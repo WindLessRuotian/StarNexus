@@ -4,7 +4,7 @@
 // - 外部网页用单独的会话，没有 Node、没有预加载脚本，也请求不到星枢的服务；
 // - 星枢自己的页面不允许跳到别处，只暴露一个改标题栏颜色的小接口。
 "use strict";
-const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, nativeTheme, screen, session, shell, webContents } = require("electron");
+const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, nativeTheme, screen, session, shell, webContents } = require("electron");
 const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const path = require("node:path");
@@ -426,6 +426,21 @@ else {
     // 界面把“关闭窗口时怎么办”告诉这里；要整个退出（比如装新版之前）也从这里说。
     ipcMain.on("prefs", (event, p) => { if (event.sender === win?.webContents && p && typeof p === "object") toTray = p.close === "tray"; });
     ipcMain.on("quit", (event) => { if (event.sender === win?.webContents) leave(); });
+    // 系统通知：任务做完了、或者停下来等用户确认，而桌宠没开、用户又没在看星枢时，界面会来要一条。点它回到主界面，并打开那段对话。
+    // 任务栏上的图标同时闪一下，直到窗口回到前面；这台电脑弹不了通知的话，至少还有这个。
+    const notes = new Set(); // 留着引用，不然通知还没被点就被回收了
+    ipcMain.on("notify", (event, n) => {
+      if (event.sender !== win?.webContents || !n || typeof n !== "object") return;
+      const text = (v, len) => String(v ?? "").slice(0, len), id = /^[\w-]{1,40}$/.test(n.open) ? n.open : "";
+      if (Notification.isSupported()) {
+        const note = new Notification({ title: text(n.title, 60) || title, body: text(n.body, 200), icon: path.join(__dirname, "icon.png") });
+        notes.add(note);
+        note.on("click", () => { front(); if (id) win?.webContents.send("pet-ask", { open: id }); });
+        for (const gone of ["click", "close", "failed"]) note.on(gone, () => notes.delete(note));
+        note.show();
+      }
+      if (win && !win.isFocused()) { win.flashFrame(true); win.once("focus", () => win?.flashFrame(false)); }
+    });
     // 开机自启：只有安装版能设（从源码运行时登记的会是开发用的那个程序）。不带参数是查，带 true/false 是改。
     ipcMain.handle("autostart", (event, on) => {
       if (event.sender !== win?.webContents) return { can: false, on: false, tray: false };

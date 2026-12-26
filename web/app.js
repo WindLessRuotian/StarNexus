@@ -290,6 +290,8 @@ function composer(key) {
   drafts.set(key, d);
   const bound = () => (route.page === "chat" ? run?.workspace : freshFolder);
   const chips = h("div", { className: "files" }), opts = h("div", { className: "opts" }), btn = h("button", { className: "send" });
+  // 这一轮正在跑、而输入框里又有字的时候，发送键是“排队”，所以另外给一个停止键：不用先把字删掉才能停
+  const haltBtn = h("button", { className: "send halt", hidden: true, title: "停止这一轮（连按两次 Esc 也行）", "aria-label": "停止这一轮" }, icon("stop"));
   const box = h("textarea", { rows: 1, value: d.text, "aria-label": "消息" });
   const size = () => { box.style.height = "auto"; box.style.height = Math.min(260, box.scrollHeight) + "px"; };
 
@@ -361,6 +363,7 @@ function composer(key) {
     btn.replaceChildren(icon(halt ? "stop" : "up"));
     btn.disabled = !halt && empty;
     btn.onclick = halt ? stop : send;
+    haltBtn.hidden = !(busy && !empty); haltBtn.onclick = stop;
     box.placeholder = route.page !== "chat" ? (S.config.workflow.flow === "host" ? "想做什么？输入 / 用技能，输入 @ 点名让谁来看" : "想做什么？输入 / 可以用技能") : run?.status === "waiting_plan" ? "想改计划就写在这里" : busy ? "继续写，这一轮结束后会自动发送" : "回复";
   }
   // 打出 @ 就列出几家让你点：点一家是让它直接回答，点两家以上是让它们各自独立回答、主持人综合
@@ -373,7 +376,7 @@ function composer(key) {
 
   const el = h("div", { className: "composer" }, chips, h("div", { className: "write" },
     iconButton("plus", "添加", (e) => { const a = e.currentTarget; menu(a, [{ label: "本地文件或图片", hint: "也可以直接粘贴或拖进来", icon: "file", run: () => picker.click() }, { label: "从资料库选", hint: "用之前上传过的文档", icon: "library", run: async () => { for (const x of await pickDocs()) if (!d.files.some((f) => f.path === x.path)) d.files.push({ ...x, thumb: "" }); draw(); box.focus(); } }, { label: "技能", hint: "常用的提示词", icon: "plug", run: () => skills(a) }, bound() && { label: "检查命令", hint: "改完代码自动运行", icon: "code", run: commands }, bound() && { label: "项目笔记", hint: "跨对话记住的目标、约定和进展", icon: "outline", run: notes }], { up: true, wide: true }); }),
-    box, picker, btn), opts);
+    box, picker, haltBtn, btn), opts);
   el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drop"); });
   el.addEventListener("dragleave", () => el.classList.remove("drop"));
   el.addEventListener("drop", (e) => { e.preventDefault(); el.classList.remove("drop"); add([...e.dataTransfer.files]); });
@@ -405,21 +408,42 @@ const FACE = { claude: "C", gpt: "G", gemini: "✦", deepseek: "D", host: "枢" 
 const ROUTED = { open: "打开网页就行", chat: "直接回答", council: "请几家各自说说看法", build: "要动手做，走协作开发", browse: "要在浏览器里替你操作" };
 // 主持人把事情交出去时，对话里写明它决定了什么
 const HANDED = { council: "请几家各自独立回答，回来由我综合", build: "要改文件，交给协作开发（出方案、写、审）", browse: "在右侧的浏览器里替你操作", open: "打开网页给你看", delegate: "交给更合适的一家来答" };
+// —— 量气泡的高度 ——
+// 气泡要不要显示“展开”，得量一下内容有没有超出，这要读排版的结果。一条一条量的话，每量一次浏览器就把整页重排一遍：
+// 480 条消息的对话，打开要三秒，全花在这上面。所以攒到一帧里一起量（先全改、再全读、最后全写，只排一次版），
+// 而且只量滚到视野附近的；没滚到的那些，滚到了再量。
+const fitQueue = new Set();
+let fitTimer = 0;
+function fitAll() {
+  fitTimer = 0;
+  const list = [...fitQueue].filter((n) => n.isConnected); fitQueue.clear();
+  const tops = list.map((n) => n.bubble.scrollTop);
+  for (const n of list) n.bubble.classList.add("shut");
+  const tall = list.map((n) => n.bubble.scrollHeight > n.bubble.clientHeight + 6);
+  list.forEach((n, i) => { const b = n.bubble; b.classList.toggle("shut", !b.classList.contains("open")); n.more.hidden = !tall[i]; b.scrollTop = n.stick ? b.scrollHeight : tops[i]; n.stick = false; });
+}
+const fitSoon = (node) => { fitQueue.add(node); if (!fitTimer) fitTimer = requestAnimationFrame(fitAll); };
+const inView = new IntersectionObserver((seenNow) => { for (const e of seenNow) if (e.isIntersecting) { inView.unobserve(e.target); fitSoon(e.target); } }, { rootMargin: "800px 0px" });
 // fold：这条消息的编号。给了就是固定高度的气泡：内容多了在气泡里用滚轮看，点“展开”才撑开；wide 表示默认就是展开的。
-function say(who, does, meta, body, { busy = false, cls = "", extra = null, fold = "", wide = false } = {}) {
+function say(who, does, meta, body, { busy = false, cls = "", extra = null, fold = "", wide = false, since = 0 } = {}) {
   const on = fold ? opened.get(fold) ?? wide : true, bubble = h("div", { className: `bubble ${fold ? (on ? "open" : "shut") : ""}` }, body);
   const more = fold && h("button", { className: "plain small more", hidden: true, onclick: () => {
     const now = !bubble.classList.contains("open"); opened.set(fold, now); bubble.classList.toggle("open", now); bubble.classList.toggle("shut", !now); more.textContent = now ? "收起" : "展开";
   } }, on ? "收起" : "展开");
-  // 画到页面上以后才量得出高度：装得下就不显示按钮；正在往外冒字的那条，自动跟到最底下。
+  // 画到页面上以后才量得出高度：装得下就不显示按钮。新画出来的等滚到视野里再量（见上面）；fit 是内容变了以后马上量这一条。
   const fit = () => { const top = bubble.scrollTop; bubble.classList.add("shut"); const tall = bubble.scrollHeight > bubble.clientHeight + 6; bubble.classList.toggle("shut", !bubble.classList.contains("open")); more.hidden = !tall; bubble.scrollTop = top; };
-  if (fold) requestAnimationFrame(() => { if (busy) bubble.scrollTop = bubble.scrollHeight; fit(); });
   // 四家用图片头像（来源和许可见 web/avatars/README.md）；图片不在或者加载不出来，就退回字母。
   // 星枢自己（检查、截图、点名这些）用的是它自己的形象 host.jpg。
   const face = NAMES[who] || who === "host" ? h("img", { src: `/avatars/${who}.jpg`, alt: "", draggable: false, onerror: (e) => e.target.replaceWith(FACE[who]) }) : FACE[who];
-  return Object.assign(h("div", { className: `msg ${who} ${cls}` }, h("div", { className: "face", "aria-hidden": "true" }, face),
-    h("div", { className: "said" }, h("div", { className: "meta" }, h("b", {}, NAMES[who] || "星枢"), does && h("span", { className: "does" }, does), meta && h("span", { className: "small soft" }, meta), busy && h("i", { className: "mark busy" }), extra), bubble, more)), { fit: fold ? fit : null, busy });
+  // since：这一步是什么时候开始的。还在跑的时候，名字旁边每秒更新一次已经用了多久，看得出它是在干活还是卡住了。
+  const node = Object.assign(h("div", { className: `msg ${who} ${cls}` }, h("div", { className: "face", "aria-hidden": "true" }, face),
+    h("div", { className: "said" }, h("div", { className: "meta" }, h("b", {}, NAMES[who] || "星枢"), does && h("span", { className: "does" }, does), meta && h("span", { className: "small soft" }, meta),
+      busy && since > 0 && h("span", { className: "small soft tick", "data-from": since }, span(Date.now() / 1000 - since)), busy && h("i", { className: "mark busy" }), extra), bubble, more)),
+    { fit: fold ? fit : null, busy, bubble, more, stick: busy }); // stick：正在往外冒字的那条，第一次量完自动跟到气泡最底下
+  if (fold) inView.observe(node);
+  return node;
 }
+setInterval(() => { for (const el of document.querySelectorAll(".tick")) el.textContent = span(Date.now() / 1000 - el.dataset.from); }, 1000);
 // —— 对话重画时不闪、不跳 ——
 // 后台每送来一点新内容，界面就要更新一次。以前是把这一轮整个重建，你正在看的气泡也跟着被换掉，滚动位置回到最上面。
 // 现在：内容没变的消息原样不动；变了的那一条只换气泡里面的东西，气泡本身还是原来那个。
@@ -431,6 +455,7 @@ function keep(old, key, sig, make) {
   node.dataset.key = key;
   const pick = (el, q) => el?.querySelector(`:scope > .said > ${q}`), ob = pick(was, ".bubble"), nb = pick(node, ".bubble"), om = pick(was, ".more"), nm = pick(node, ".more");
   if (!ob || !nb || !om !== !nm) return node; // 以前没有，或者样子差得太多：整条换掉
+  inView.unobserve(node); // 新做的这条只是拿来拆零件的，不会上屏
   const follow = near(ob), top = ob.scrollTop;
   if (was.className.split(" ")[1] !== node.className.split(" ")[1]) was.querySelector(":scope > .face").replaceWith(node.querySelector(":scope > .face")); // 这一步刚开始时还不知道由谁来做，定下来以后头像要换成它的
   ob.replaceChildren(...nb.childNodes); ob.className = nb.className;
@@ -503,7 +528,7 @@ function stepMsg(t, s, final) {
   const aside = s.role === "route" || ["saver", "compact"].includes(s.role);
   return say(who, s.title + (tag ? `（回答${tag}）` : ""), meta, [body,
     used.length > 0 && s.role !== "route" && h("details", { className: "used" }, h("summary", {}, `${busy ? "正在用工具，已经用了" : "用了"} ${used.count} 次工具`), h("div", { className: "tools" }, used)), s.notes.map((n) => h("p", { className: "note" }, n))],
-    { busy, fold: aside ? "" : s.id, wide: final, cls: final ? "final" : aside ? "aside" : "",
+    { busy, since: s.started, fold: aside ? "" : s.id, wide: final, cls: final ? "final" : aside ? "aside" : "",
       extra: final && s.text && iconButton("copy", "复制回答", act(async () => { await navigator.clipboard.writeText(s.text); toast("已复制"); }), { style: "padding:3px" }) });
 }
 function changeCard(t) {
@@ -593,7 +618,14 @@ function drawTurns() {
   });
   const top = box.scrollTop;
   place(host, next);
-  box.scrollTop = end ? box.scrollHeight : top;
+  if (end) pinEnd(box); else { box.scrollTop = top; const b = $("to-end"); if (b && !b.hidden && live(run)) { b.classList.add("fresh"); b.lastChild.textContent = "有新内容"; } }
+}
+// 停在对话最底下。没滚到的那几轮高度是估的，画出来以后会变，所以接下来两帧再对一次；这期间用户自己滚了就不管了。
+function pinEnd(box) {
+  const drop = () => { box.scrollTop = box.scrollHeight; return box.scrollTop; }; // 设进去的数会被截到能滚到的最大值，所以要读回来才知道真停在哪
+  let left = 4, at = drop();
+  const again = () => { if (!box.isConnected || Math.abs(box.scrollTop - at) > 2) return; at = drop(); if (--left > 0) requestAnimationFrame(again); };
+  requestAnimationFrame(again);
 }
 // 撤回一条消息：它和它后面的全部内容从对话里移走，原话（连同附件）回到输入框，可以改了再发。还在跑的那一轮会先停下。
 // 只撤最后一轮、没碰过文件、也没在跑的，不用问，直接撤——反正发下一条之前都能恢复；别的情况先说清楚会发生什么。
@@ -630,9 +662,12 @@ function head(title, extra = []) {
 }
 function chatPage() {
   dock = composer(run.id);
-  $("main").replaceChildren(h("div", { id: "head" }), h("div", { className: "scroll", id: "scroll" }, h("div", { className: "col", id: "turns" })), h("div", { className: "dock" }, h("div", { id: "lines" }), dock.el));
+  // 往上翻着看的时候，输入框上方出现“回到底部”；这期间又来了新内容，就写“有新内容”
+  const toEnd = h("button", { className: "to-end", id: "to-end", hidden: true, onclick: () => { const b = $("scroll"); b.scrollTo({ top: b.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); } }, icon("down", 15), h("span", {}, "回到底部"));
+  $("main").replaceChildren(h("div", { id: "head" }), h("div", { className: "scroll", id: "scroll" }, h("div", { className: "col", id: "turns" })), h("div", { className: "dock" }, toEnd, h("div", { id: "lines" }), dock.el));
+  $("scroll").addEventListener("scroll", () => { const b = $("scroll"), far = b.scrollHeight - b.scrollTop - b.clientHeight > 260; toEnd.hidden = !far; if (!far) { toEnd.classList.remove("fresh"); toEnd.lastChild.textContent = "回到底部"; } }, { passive: true });
   drawChat();
-  $("scroll").scrollTop = $("scroll").scrollHeight;
+  pinEnd($("scroll"));
   dock.focus();
 }
 function drawChat() {
@@ -854,7 +889,10 @@ function ask1() {
   const all = [...HELLOS, ...timed, ...timed].filter((x) => x !== asked);
   return (asked = all[Math.floor(Math.random() * all.length)]);
 }
+let homeSeen = false; // 这次打开星枢以来进过首页没有：立绘滑进来、星枢娘钻出来、问话冒出来，只在第一次演；以后每次回首页都直接站好
 function newPage() {
+  if (homeSeen) document.documentElement.dataset.met = "1";
+  homeSeen = true;
   dock = composer("new");
   const cast = h("div", { className: "cast", "aria-hidden": "true" }, ["claude", "gpt", "gemini", "deepseek"].map((who, i) => h("img", { className: `stand s${i}`, src: `/avatars/stand-${who}.png`, alt: "", draggable: false, onerror: (e) => e.target.remove() })));
   // 鼠标在首页上移动时，告诉立绘它在哪（-1 到 1），样式里据此把立绘错开一点；系统设了“减少动态效果”就不动。
@@ -1379,6 +1417,19 @@ async function render() {
   return was === "usage" ? sweep("sweep-out", show) : show();
 }
 addEventListener("hashchange", act(render));
+// 连按两次 Esc 停止正在进行的这一轮。只按一次不算：一轮可能已经跑了十几分钟，怕误碰。
+let escAt = 0;
+addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.isComposing || route.page !== "chat" || !run || !live(run) || document.querySelector("dialog[open], .menu")) return;
+  if (Date.now() - escAt < 2000) { escAt = 0; const id = run.id; act(async () => { await api(`runs/${id}/cancel`, {}); toast("已停止"); })(); }
+  else { escAt = Date.now(); toast("再按一次 Esc 停止这一轮"); }
+});
+// 窗口不在前面超过 20 秒，或者被收起来了：首页的立绘和星图先歇着（它们闲着也要占几个百分点的 CPU），回来再动。
+let restTimer = 0;
+const rest = (on) => { clearTimeout(restTimer); if (on) restTimer = setTimeout(() => (document.documentElement.dataset.idle = "1"), 20000); else delete document.documentElement.dataset.idle; };
+addEventListener("blur", () => rest(true)); addEventListener("focus", () => rest(false));
+addEventListener("pointermove", () => { if (document.documentElement.dataset.idle) rest(!document.hasFocus()); }, { passive: true });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { clearTimeout(restTimer); document.documentElement.dataset.idle = "1"; } else rest(!document.hasFocus()); });
 addEventListener("keydown", (e) => {
   if (!(e.ctrlKey || e.metaKey)) return;
   if (e.key === "k") { e.preventDefault(); if (!document.querySelector("dialog")) find(); }
@@ -1424,13 +1475,21 @@ async function browserJob(job) {
 const petWas = new Map();
 let petEvent = null, petLast = "";
 function petTell() {
-  if (!window.shell?.pet || !S) return;
-  const cfg = S.config.pet || { on: false, size: 220 }, short = (t) => (t.length > 26 ? t.slice(0, 25) + "…" : t);
-  for (const r of S.runs) { // 哪个对话刚从“在做”变成了别的：做完了庆祝一下，没做成叹口气；你自己停掉的不算
-    if (petWas.get(r.id) === "running" && !live(r) && ["done", "failed"].includes(r.last))
-      petEvent = { n: Date.now(), kind: r.last === "failed" ? "fail" : "done", text: `${r.last === "failed" ? "这一轮没做成" : r.status === "ready" ? "做好了，等你看一眼" : "做完啦"}：${short(r.title)}`, id: r.id };
+  if (!S) return;
+  const cfg = S.config.pet || { on: false, size: 220 }, short = (t) => (t.length > 26 ? t.slice(0, 25) + "…" : t), news = [];
+  for (const r of S.runs) { // 哪个对话刚从“在做”变成了别的：做完了庆祝一下，没做成叹口气；你自己停掉的不算。停下来等你确认的也算一件事
+    const was = petWas.get(r.id);
+    if (was === "running" && !live(r) && ["done", "failed"].includes(r.last))
+      news.push(petEvent = { n: Date.now(), kind: r.last === "failed" ? "fail" : "done", text: `${r.last === "failed" ? "这一轮没做成" : r.status === "ready" ? "做好了，等你看一眼" : "做完啦"}：${short(r.title)}`, id: r.id });
+    else if (was && was !== r.status && ["waiting_plan", "waiting_quota", "waiting_site"].includes(r.status)) news.push({ kind: "wait", text: `等你确认：${short(r.title)}`, id: r.id });
     petWas.set(r.id, r.status);
   }
+  // 谁来提醒：桌宠开着就由她来（气泡加动作，下面照旧）；没开桌宠、而你这会儿又没在看星枢，才弹系统的通知。点通知回到那段对话。
+  if (news.length && window.shell?.notify && !(window.shell.pet && cfg.on === true) && (document.hidden || !document.hasFocus())) {
+    const x = news.at(-1);
+    window.shell.notify({ title: x.kind === "wait" ? "星枢在等你确认" : x.kind === "fail" ? "星枢：这一轮没做成" : "星枢：做完了", body: news.length > 1 ? `${x.text}\n另外还有 ${news.length - 1} 件` : x.text, open: x.id });
+  }
+  if (!window.shell?.pet) return;
   const waiting = S.runs.filter((r) => ["waiting_plan", "waiting_quota", "waiting_site"].includes(r.status)), running = S.runs.filter((r) => r.status === "running"), busy = S.bodies.filter((b) => b.busy).map((b) => b.label);
   const fresh = petEvent && Date.now() - petEvent.n < 20000 ? petEvent : null; // 刚发生的事只说一小会儿，免得桌宠重开时又演一遍
   const msg = {

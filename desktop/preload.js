@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld("shell", {
   prefs: (p) => ipcRenderer.send("prefs", p),
   autostart: (on) => ipcRenderer.invoke("autostart", on),
   quit: () => ipcRenderer.send("quit"),
+  // 没开桌宠时，任务做完或者等你确认，弹一条系统通知；点通知回到主界面的那段对话。
+  notify: (n) => ipcRenderer.send("notify", n),
   // 界面这几个进程（窗口、内置浏览器、显卡进程）此刻占了多少 CPU 和内存。后台和模型命令行的数由后台报。
   load: () => ipcRenderer.invoke("load"),
 });

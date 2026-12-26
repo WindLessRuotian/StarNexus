@@ -360,6 +360,7 @@ export function sky(canvas, { full, pick }) {
   function loop(t) {
     timer = 0;
     if (!canvas.isConnected || still.matches) return; // 离开页面就停，不白费电
+    if (document.documentElement.dataset.idle) { timer = setTimeout(() => (timer = requestAnimationFrame(loop)), 600); return; } // 窗口闲着（不在前面一阵子了，见 app.js 的 rest）：先不画，过会儿再看
     if (t - last > 30) { advance(t, data.live.length > 0); if (auto && !drag) yaw += Math.min(0.1, (t - last) / 1000) * 0.018; last = t; draw(t); } // 镜头自己慢慢绕，看得出立体
     timer = requestAnimationFrame(loop);
   }
