@@ -11,6 +11,7 @@ const VERDICT = {
   pass: ["good", "其他厂商的模型审查过，没有未解决的严重问题。"],
   same_vendor: ["warn", "没有严重问题，但审查者和主笔来自同一家，独立性有限。"],
   unreviewed: ["warn", "没有人审查过这次改动，请自己仔细看。"],
+  direct: ["warn", "这是你点名让它直接做的：没有出方案，也没有别家审查，请自己看一眼再应用。想让别家把关，可以接着说“@GPT @Gemini 审一下这次改动”。"],
   open_issues: ["bad", "已经返工并做完最后审查，下面这些意见还没解决，由你来定："],
   unfinished: ["warn", "这一轮中途停下了，改动没有审查完。"],
 };
@@ -80,7 +81,7 @@ const day = (t) => new Date(t * 1000).toLocaleString("zh-CN", { month: "numeric"
 const span = (s) => (s < 60 ? `${Math.max(1, Math.round(s))} 秒` : `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒`);
 const count = (n) => (n >= 1e4 ? `${(n / 1e4).toFixed(1)} 万` : String(n));
 const base = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
-const live = (r) => ["running", "waiting_plan", "waiting_quota"].includes(r?.status);
+const live = (r) => ["running", "waiting_plan", "waiting_quota", "waiting_site"].includes(r?.status);
 const isDark = () => (localStorage.theme || "auto") === "dark" || ((localStorage.theme || "auto") === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
 
 const canvas = h("canvas", { "aria-hidden": "true" });
@@ -101,7 +102,9 @@ function topbar() {
     iconButton("menu", "菜单", (e) => menu(e.currentTarget, [
       { label: "新建对话", hint: "Ctrl + J", icon: "plus", run: () => go("#/new") }, { label: "搜索", hint: "Ctrl + K", icon: "search", run: find }, null,
       "外观", ...[["auto", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([id, label]) => ({ label, checked: (localStorage.theme || "auto") === id, run: () => theme(id) })), null,
-      { label: "面板", run: () => go("#/usage") }, { label: "模型与技能", run: () => go("#/models") }, { label: "设置", run: () => go("#/settings") }])),
+      // 桌宠的开关放一个在这里，点一下就出来或收起，不用进设置；只在桌面程序里有
+      ...(window.shell?.pet ? [{ label: "桌宠", checked: S.config.pet?.on === true, run: act(async () => { S = await api("config", { pet: { on: !S.config.pet?.on } }); petTell(); if (route.page === "settings") settingsPage(); }) }, null] : []),
+      { label: "面板", run: () => go("#/usage") }, { label: "配置", run: () => { confWant = "set"; go("#/usage"); } }, { label: "设置", run: () => go("#/settings") }])),
     iconButton("sidebar", "收起侧栏", () => fold(true)), iconButton("back", "后退", () => history.back()), iconButton("forward", "前进", () => history.forward()));
 }
 function fold(on) { document.body.classList.toggle("folded", on); localStorage.folded = on ? "1" : ""; render(); }
@@ -132,7 +135,7 @@ function list() {
   const kids = (id) => S.runs.filter((r) => r.parent === id);
   const row = (r, child) => [h("div", { className: `item${child ? " child" : ""}`, "aria-current": route.id === r.id ? "page" : null, title: r.title },
     h("button", { className: "open", "aria-label": r.title, onclick: () => open(r.id) }),
-    r.status === "running" ? h("i", { className: "mark busy", title: "进行中" }) : ["ready", "waiting_plan", "waiting_quota"].includes(r.status) && h("i", { className: "mark", title: "等你处理" }),
+    r.status === "running" ? h("i", { className: "mark busy", title: "进行中" }) : ["ready", "waiting_plan", "waiting_quota", "waiting_site"].includes(r.status) && h("i", { className: "mark", title: "等你处理" }),
     h("span", { className: "name" }, r.title), iconButton("more", `管理 ${r.title}`, (e) => manage(e.currentTarget, r))), !child && !r.pinned && kids(r.id).filter((k) => !k.pinned).map((k) => row(k, true))];
   const group = (key, title, tip, rows) => rows.length ? h("section", { className: "group" },
     h("button", { title: tip, "aria-expanded": String(!shut.has(key)), onclick: () => { shut.has(key) ? shut.delete(key) : shut.add(key); store("shut", [...shut]); list(); } }, h("span", {}, title), icon(shut.has(key) ? "right" : "down", 13)),
@@ -160,9 +163,32 @@ function account() {
     pct.length > 0 && h("i", { className: "ring", style: `--p:${low}%`, title: `最紧的一家还剩 ${low}%` }));
   $("account").onclick = (e) => menu(e.currentTarget, [...S.bodies.map((b) => h("div", { className: b.id, style: "padding:5px 10px" },
     h("div", { className: "row" }, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("span", { className: "grow" }, b.label), h("span", { className: "soft small" }, stateText(b))),
+    b.id === "claude" && S.claude?.advising && h("small", {}, "借的是 Gemini 自带的那份额度，只当顾问"),
     b.quota.map((q) => h("small", {}, `${quotaName(q.window)} 剩 ${Math.round(q.left_pct)}%${q.resets_at ? `，${day(q.resets_at)} 重置` : ""}`)))), null,
     S.deepseek.balance.length > 0 && h("div", { className: "row", style: "padding:5px 10px" }, h("i", { className: "dot", style: "--c:var(--deepseek)" }), h("span", { className: "grow" }, "DeepSeek"), h("span", { className: "soft small" }, `余额 ${money(S.deepseek)}`)), S.deepseek.balance.length > 0 && null,
-    { label: "面板", run: () => go("#/usage") }, { label: "模型与技能", run: () => go("#/models") }, { label: "设置", run: () => go("#/settings") }], { up: true, wide: true });
+    loadBox(), null,
+    { label: "面板", run: () => go("#/usage") }, { label: "配置（模型、分工、技能）", run: () => { confWant = "set"; go("#/usage"); } }, { label: "设置", run: () => go("#/settings") }], { up: true, wide: true });
+}
+// 额度弹窗里的“本程序占用”：星枢自己此刻占了多少 CPU 和内存，开着弹窗时每两秒更新一次，关了就停。
+// 后台和它拉起来的模型命令行由后台统计（/api/load）；界面那几个进程（窗口、内置浏览器、显卡进程）由桌面外壳统计（shell.load）。
+// 在普通浏览器里打开时没有外壳：窗口要是后台自己拉起来的，就用后台算的那一份；都没有就不列“界面”。
+const size = (n) => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${Math.round(n / 1024 ** 2)} MB`);
+function loadBox() {
+  const box = h("div", { className: "load", title: "CPU 是占整台电脑（所有核）的百分之几；内存按独占的算，和任务管理器的数字会有些出入" }, h("div", { className: "row" }, h("span", { className: "grow" }, "本程序占用"), h("span", { className: "soft small" }, "正在量……")));
+  const NAME = { ui: "界面", server: "后台", tools: "模型命令行" };
+  const tick = async () => {
+    const [back, shell] = await Promise.all([api("load").catch(() => null), window.shell?.load ? window.shell.load().catch(() => null) : null]);
+    if (!box.isConnected) return;
+    const parts = (back?.parts || []).filter((p) => p.id !== "ui" || !shell).map((p) => ({ ...p })), mine = parts.find((p) => p.id === "ui");
+    if (shell) parts.unshift({ id: "ui", ...shell }); else if (mine) parts.unshift(parts.splice(parts.indexOf(mine), 1)[0]);
+    const shown = parts.filter((p) => p.count > 0 || p.id === "tools"), cpu = shown.reduce((n, p) => n + p.cpu, 0), mem = shown.reduce((n, p) => n + p.mem, 0);
+    if (!shown.length) return box.replaceChildren(h("div", { className: "row" }, h("span", { className: "grow" }, "本程序占用"), h("span", { className: "soft small" }, "这个系统上量不了")));
+    box.replaceChildren(h("div", { className: "row" }, h("span", { className: "grow" }, "本程序占用"), h("b", {}, `CPU ${cpu.toFixed(1)}%`), h("b", {}, `内存 ${size(mem)}`)),
+      ...shown.map((p) => h("div", { className: "row part" }, h("span", { className: "grow" }, NAME[p.id], p.id === "tools" && (p.count ? `（${p.count} 个在跑）` : "（没在跑）")), h("small", {}, `${p.cpu.toFixed(1)}%`), h("small", {}, size(p.mem)))));
+    setTimeout(tick, 2000);
+  };
+  setTimeout(tick, 0);
+  return box;
 }
 const QUOTA = { "5h": "5 小时", weekly: "每周", "7 天": "每周" };
 const quotaName = (w) => { const [span, only] = w.split(" · "); return (QUOTA[span] || span) + (only ? `（仅 ${only}）` : ""); };
@@ -178,13 +204,21 @@ function updateButton() {
     if (!u.ready) { S = await api("update/download", {}); return updateButton(); }
     if (!(await ask({ title: `更新到 ${u.latest}？`, text: "星枢会关闭，在后台装好新版，再自动打开，大约半分钟。对话、设置和资料库都会保留。", ok: "重启并更新" }))) return;
     await api("update/install", {});
-    window.close();
+    if (window.shell?.quit) window.shell.quit(); else window.close(); // 设了“关窗口收到托盘”的话，光关窗口退不掉
   });
 }
+// Claude 换了来路（订阅的 ↔ 借 Gemini 自带的），分工跟着换：告诉用户一声。只在真的变了的时候说，刚装好第一次打开不说。
+const strategyText = () => (S.claude?.advising ? `${S.claude.choice === "auto" ? S.claude.why || "订阅版的 Claude 现在用不了" : "照你的设置"}，已改借 Gemini 自带的那份额度：Claude 只当顾问，Gemini 主持、GPT 写代码。` : `${S.claude?.choice === "auto" ? "订阅版的 Claude 能用了" : "照你的设置"}，已换回常规分工：Claude 写代码。`);
+function strategyNote() {
+  const now = S.claude?.advising ? "1" : "0", was = localStorage.advising;
+  localStorage.advising = now;
+  if (was !== undefined && was !== now) toast(strategyText());
+}
 function side() {
+  strategyNote(); shellTell();
   topbar(); nav(); list(); account(); updateButton();
   $("demo").hidden = !S.demo;
-  const waiting = S.runs.filter((r) => ["waiting_plan", "waiting_quota", "ready"].includes(r.status)).length;
+  const waiting = S.runs.filter((r) => ["waiting_plan", "waiting_quota", "waiting_site", "ready"].includes(r.status)).length;
   document.title = `${waiting ? `(${waiting}) ` : ""}星枢${S.edition ? " · " + S.edition : ""}`;
 }
 function find() {
@@ -302,6 +336,14 @@ function composer(key) {
       fields: [{ label: "检查命令", value: known.check, hint: "例如 npm test" }, { label: "准备命令，首次检查前运行一次", value: known.setup, hint: "例如 npm ci" }] });
     if (v) { S = await api("config", { projects: { [path]: { ...known, check: v[0].trim(), setup: v[1].trim() } } }); draw(); }
   }
+  async function notes() {
+    const path = bound();
+    if (!path) return toast("先选项目文件夹");
+    const got = await api("notes", { workspace: path });
+    const v = await ask({ title: `${base(path)} 的项目笔记`, ok: "保存", text: S.config.workflow.memory ? "每次任务做完会自动更新；以后在这个项目里开新对话，也会带上它。可以直接改，清空就是全部忘掉。" : "自动记笔记已经在设置里关掉了，这里的内容不会再更新，也不会带给模型。",
+      fields: [{ label: "笔记", value: got.text, rows: 14, hint: "还没有笔记。做完一个任务后会自动出现，也可以自己先写几条。" }] });
+    if (v) { await api("notes", { workspace: path, text: v[0] }); toast("已保存"); }
+  }
   const skills = (anchor) => menu(anchor, [...S.skills.map((s) => ({ label: "/" + s.name, hint: s.text.slice(0, 46), run: () => { box.value = `/${s.name} ${box.value.replace(/^\/\S*\s*/, "")}`; d.text = box.value; size(); box.focus(); } })),
     null, { label: "管理技能", run: () => go("#/models") }], { up: true, wide: true });
 
@@ -319,28 +361,19 @@ function composer(key) {
     btn.replaceChildren(icon(halt ? "stop" : "up"));
     btn.disabled = !halt && empty;
     btn.onclick = halt ? stop : send;
-    box.placeholder = route.page !== "chat" ? "想做什么？输入 / 可以用技能" : run?.status === "waiting_plan" ? "想改计划就写在这里" : busy ? "继续写，这一轮结束后会自动发送" : "回复";
+    box.placeholder = route.page !== "chat" ? (S.config.workflow.flow === "host" ? "想做什么？输入 / 用技能，输入 @ 点名让谁来看" : "想做什么？输入 / 可以用技能") : run?.status === "waiting_plan" ? "想改计划就写在这里" : busy ? "继续写，这一轮结束后会自动发送" : "回复";
   }
-  box.addEventListener("input", () => { d.text = box.value; size(); draw(); if (box.value === "/") skills(box); });
+  // 打出 @ 就列出几家让你点：点一家是让它直接回答，点两家以上是让它们各自独立回答、主持人综合
+  const mention = (anchor) => menu(anchor, S.bodies.filter((b) => b.state === "ready").map((b) => ({ label: "@" + b.label, hint: S.config.workflow.advisor === b.id ? "顾问" : S.config.roles.host?.[0] === b.id ? "主持人" : "", run: () => {
+    const at = box.selectionStart, v = box.value; box.value = `${v.slice(0, at)}${b.label} ${v.slice(at)}`; d.text = box.value; box.focus(); box.selectionStart = box.selectionEnd = at + b.label.length + 1; size(); draw(); } })), { up: true });
+  box.addEventListener("input", (e) => { d.text = box.value; size(); draw(); if (box.value === "/") skills(box);
+    const at = box.selectionStart; if (e.data === "@" && S.config.workflow.flow === "host" && !/[A-Za-z0-9.]/.test(box.value[at - 2] || "")) mention(box); });
   box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (box.value.trim() || d.files.length) send(); } });
   box.addEventListener("paste", (e) => { const files = [...e.clipboardData.files]; if (files.length) { e.preventDefault(); add(files); } });
 
-  const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-  let ear = null;
-  // 桌面程序里没有浏览器的在线识别，改用 Windows 自带的语音输入。
-  const mic = window.shell ? iconButton("mic", "语音输入（Windows 自带，等同 Win+H）", act(async () => { box.focus(); await api("dictate", {}); })) : Speech && iconButton("mic", "语音输入（由浏览器的在线语音服务识别）", () => {
-    if (ear) return ear.stop();
-    const before = box.value;
-    ear = Object.assign(new Speech(), { lang: "zh-CN", interimResults: true, continuous: true });
-    ear.onresult = (e) => { d.text = box.value = before + [...e.results].map((r) => r[0].transcript).join(""); size(); draw(); };
-    ear.onerror = (e) => { if (e.error !== "aborted" && e.error !== "no-speech") toast(e.error === "not-allowed" ? "没有麦克风权限，请在窗口里允许使用麦克风" : `语音识别用不了：${e.error}`); };
-    ear.onend = () => { ear = null; mic.classList.remove("on"); };
-    ear.start();
-    mic.classList.add("on");
-  });
   const el = h("div", { className: "composer" }, chips, h("div", { className: "write" },
-    iconButton("plus", "添加", (e) => { const a = e.currentTarget; menu(a, [{ label: "本地文件或图片", hint: "也可以直接粘贴或拖进来", icon: "file", run: () => picker.click() }, { label: "从资料库选", hint: "用之前上传过的文档", icon: "library", run: async () => { for (const x of await pickDocs()) if (!d.files.some((f) => f.path === x.path)) d.files.push({ ...x, thumb: "" }); draw(); box.focus(); } }, { label: "技能", hint: "常用的提示词", icon: "plug", run: () => skills(a) }, bound() && { label: "检查命令", hint: "改完代码自动运行", icon: "code", run: commands }], { up: true, wide: true }); }),
-    box, picker, mic, btn), opts);
+    iconButton("plus", "添加", (e) => { const a = e.currentTarget; menu(a, [{ label: "本地文件或图片", hint: "也可以直接粘贴或拖进来", icon: "file", run: () => picker.click() }, { label: "从资料库选", hint: "用之前上传过的文档", icon: "library", run: async () => { for (const x of await pickDocs()) if (!d.files.some((f) => f.path === x.path)) d.files.push({ ...x, thumb: "" }); draw(); box.focus(); } }, { label: "技能", hint: "常用的提示词", icon: "plug", run: () => skills(a) }, bound() && { label: "检查命令", hint: "改完代码自动运行", icon: "code", run: commands }, bound() && { label: "项目笔记", hint: "跨对话记住的目标、约定和进展", icon: "outline", run: notes }], { up: true, wide: true }); }),
+    box, picker, btn), opts);
   el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drop"); });
   el.addEventListener("dragleave", () => el.classList.remove("drop"));
   el.addEventListener("drop", (e) => { e.preventDefault(); el.classList.remove("drop"); add([...e.dataTransfer.files]); });
@@ -361,37 +394,117 @@ const tail = (s) => {
   if (["plan", "draft", "review"].includes(s.role) && last?.[0] === "text" && /^\s*[{`]/.test(last[1])) return "正在整理结果……"; // 结构化输出，不给人看原文
   return last ? last[1].split("\n").filter((x) => x.trim()).pop()?.slice(0, 90) : "";
 };
-function brief(s) {
-  if (s.status === "running") return tail(s) || "正在想……";
-  if (s.status === "skipped") return "缺席";
-  if (s.status === "cancelled") return "已停止";
-  if (s.role === "check") return s.data?.why || "";
-  if (s.role === "shot") return s.data?.shots?.length ? `${s.data.shots.length} 张，交给审查者看` : s.text;
-  if (s.role === "review") { const n = s.data?.findings?.length; return s.status === "failed" ? "没完成" : n ? `提了 ${n} 条意见` : "没有发现问题"; }
-  return s.status === "failed" ? "没完成" : "";
+// 用过的工具，一次一行。连着几次一模一样的（同一个文件、同一个词）并成一行，后面标 ×N；总次数还是按实际调用算。
+const tools = (s) => {
+  const rows = [], all = s.log.filter(([k]) => k === "tool");
+  for (const [, t] of all) { const last = rows.at(-1); if (last && last[0] === t) last[1]++; else rows.push([t, 1]); }
+  return Object.assign(rows.map(([t, n]) => h("div", { title: n > 1 ? `${t}（连着 ${n} 次）` : t }, t, n > 1 && h("small", { className: "soft" }, ` ×${n}`))), { count: all.length });
+};
+// —— 群聊式的展示 —— 每一步是某一家说的一句话：有头像、名字，旁边标着它这一步在干什么。星枢自己（检查、截图、省额这些）也算一位。
+const FACE = { claude: "C", gpt: "G", gemini: "✦", deepseek: "D", host: "枢" };
+const ROUTED = { open: "打开网页就行", chat: "直接回答", council: "请几家各自说说看法", build: "要动手做，走协作开发", browse: "要在浏览器里替你操作" };
+// 主持人把事情交出去时，对话里写明它决定了什么
+const HANDED = { council: "请几家各自独立回答，回来由我综合", build: "要改文件，交给协作开发（出方案、写、审）", browse: "在右侧的浏览器里替你操作", open: "打开网页给你看", delegate: "交给更合适的一家来答" };
+// fold：这条消息的编号。给了就是固定高度的气泡：内容多了在气泡里用滚轮看，点“展开”才撑开；wide 表示默认就是展开的。
+function say(who, does, meta, body, { busy = false, cls = "", extra = null, fold = "", wide = false } = {}) {
+  const on = fold ? opened.get(fold) ?? wide : true, bubble = h("div", { className: `bubble ${fold ? (on ? "open" : "shut") : ""}` }, body);
+  const more = fold && h("button", { className: "plain small more", hidden: true, onclick: () => {
+    const now = !bubble.classList.contains("open"); opened.set(fold, now); bubble.classList.toggle("open", now); bubble.classList.toggle("shut", !now); more.textContent = now ? "收起" : "展开";
+  } }, on ? "收起" : "展开");
+  // 画到页面上以后才量得出高度：装得下就不显示按钮；正在往外冒字的那条，自动跟到最底下。
+  const fit = () => { const top = bubble.scrollTop; bubble.classList.add("shut"); const tall = bubble.scrollHeight > bubble.clientHeight + 6; bubble.classList.toggle("shut", !bubble.classList.contains("open")); more.hidden = !tall; bubble.scrollTop = top; };
+  if (fold) requestAnimationFrame(() => { if (busy) bubble.scrollTop = bubble.scrollHeight; fit(); });
+  // 四家用图片头像（来源和许可见 web/avatars/README.md）；图片不在或者加载不出来，就退回字母。
+  // 星枢自己（检查、截图、点名这些）用的是它自己的形象 host.jpg。
+  const face = NAMES[who] || who === "host" ? h("img", { src: `/avatars/${who}.jpg`, alt: "", draggable: false, onerror: (e) => e.target.replaceWith(FACE[who]) }) : FACE[who];
+  return Object.assign(h("div", { className: `msg ${who} ${cls}` }, h("div", { className: "face", "aria-hidden": "true" }, face),
+    h("div", { className: "said" }, h("div", { className: "meta" }, h("b", {}, NAMES[who] || "星枢"), does && h("span", { className: "does" }, does), meta && h("span", { className: "small soft" }, meta), busy && h("i", { className: "mark busy" }), extra), bubble, more)), { fit: fold ? fit : null, busy });
 }
-const tools = (s) => s.log.filter(([k]) => k === "tool").map(([, t]) => h("div", { title: t }, t));
-function fold2(id, start, title, body, cls = "") {
-  const el = h("details", { className: `step ${cls}`, open: opened.get(id) ?? start }, h("summary", {}, title, icon("right", 14)), h("div", { className: "in" }, body));
-  el.firstChild.addEventListener("click", () => opened.set(id, !el.open));
-  return el;
+// —— 对话重画时不闪、不跳 ——
+// 后台每送来一点新内容，界面就要更新一次。以前是把这一轮整个重建，你正在看的气泡也跟着被换掉，滚动位置回到最上面。
+// 现在：内容没变的消息原样不动；变了的那一条只换气泡里面的东西，气泡本身还是原来那个。
+const near = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+function keep(old, key, sig, make) {
+  const was = old?.get(key);
+  if (was && was.sig === sig) return was;
+  const node = Object.assign(make(), { sig });
+  node.dataset.key = key;
+  const pick = (el, q) => el?.querySelector(`:scope > .said > ${q}`), ob = pick(was, ".bubble"), nb = pick(node, ".bubble"), om = pick(was, ".more"), nm = pick(node, ".more");
+  if (!ob || !nb || !om !== !nm) return node; // 以前没有，或者样子差得太多：整条换掉
+  const follow = near(ob), top = ob.scrollTop;
+  if (was.className.split(" ")[1] !== node.className.split(" ")[1]) was.querySelector(":scope > .face").replaceWith(node.querySelector(":scope > .face")); // 这一步刚开始时还不知道由谁来做，定下来以后头像要换成它的
+  ob.replaceChildren(...nb.childNodes); ob.className = nb.className;
+  pick(was, ".meta").replaceWith(pick(node, ".meta"));
+  if (om) om.textContent = nm.textContent;
+  Object.assign(was, { className: node.className, sig, busy: node.busy });
+  was.fit?.();
+  ob.scrollTop = node.busy && follow ? ob.scrollHeight : top; // 你往上翻着看的时候不拽你；你停在最底下，它就接着往下跟
+  return was;
 }
-function stepView(t, s, last) {
+/** 把 parent 的孩子换成 nodes，留下来的节点不挪窝（挪了它里面的滚动位置就丢了）。 */
+function place(parent, nodes) {
+  const stay = new Set(nodes);
+  for (const c of [...parent.childNodes]) if (!stay.has(c)) c.remove();
+  nodes.forEach((n, i) => { if (parent.childNodes[i] !== n) parent.insertBefore(n, parent.childNodes[i] || null); });
+}
+// 正在往外冒的字：后台是一截一截送来的，照原样显示就一卡一卡。这里匀着往外放，零点几秒内追上；系统设了“减少动态效果”就直接显示。
+const flow = new Map(); // 步骤编号 → { el, text, at }
+let flowing = 0;
+function stream(id, text) {
+  const f = flow.get(id) || { text: "", at: 0 };
+  if (!text.startsWith(f.text.slice(0, 40))) f.at = Math.max(0, text.length - 200); // 太长被截掉了开头：别从头再放一遍
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) f.at = text.length;
+  f.text = text; f.at = Math.min(f.at, text.length);
+  f.el = h("div", { className: "stream" }, md(text.slice(0, f.at)));
+  flow.set(id, f);
+  if (!flowing) flowing = requestAnimationFrame(pump);
+  return f.el;
+}
+function pump() {
+  flowing = 0;
+  const box = $("scroll"), end = box && box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  let more = false;
+  for (const [id, f] of flow) {
+    if (!f.el.isConnected) { flow.delete(id); continue; } // 这一步已经不在屏幕上了
+    if (f.at >= f.text.length) continue;
+    f.at = Math.min(f.text.length, f.at + Math.max(1, Math.ceil((f.text.length - f.at) / 14)));
+    const bubble = f.el.closest(".bubble"), follow = bubble && near(bubble);
+    f.el.replaceChildren(md(f.text.slice(0, f.at)));
+    if (follow) bubble.scrollTop = bubble.scrollHeight;
+    more ||= f.at < f.text.length;
+  }
+  if (end && box) box.scrollTop = box.scrollHeight;
+  if (more) flowing = requestAnimationFrame(pump);
+}
+// final：这一轮最后要交给用户的那句话，不收起，边框亮一点，带复制按钮。
+function stepMsg(t, s, final) {
   if (s.role === "user") return h("div", { className: "user" }, h("div", {}, s.text));
-  const tag = t.mode === "council" && s.role === "answer" && Object.entries(t.sources).find(([, b]) => b === s.body)?.[0];
-  const findings = s.role === "review" ? s.data?.findings || [] : [];
-  const head = [s.status === "running" ? h("i", { className: "mark busy" }) : null, h("span", {}, s.title), s.body && h("span", { className: "who" }, NAMES[s.body] + (tag ? `（${tag}）` : "")),
-    h("span", { className: "small", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, brief(s)), s.ended && s.role !== "check" && h("span", { className: "small" }, span(s.ended - s.started))];
-  const partial = s.status === "running" && !["plan", "draft", "review"].includes(s.role) ? s.log.filter(([k]) => k === "text").map(([, x]) => x).join("\n\n") : "";
-  const body = [s.notes.map((n) => h("p", { className: "note" }, n)), h("div", { className: "tools" }, tools(s)),
-    ["plan", "draft"].includes(s.role) && s.data ? planView(s.data) : s.role === "check" ? h("pre", { className: "out" }, s.text) : s.role === "shot" ? h("div", { className: "thumbs" }, (s.data?.shots || []).map((x) => thumb(x.path, x.label))) : md(s.text || partial),
-    findings.map((f) => h("div", { className: "finding" }, h("span", { className: `sev ${f.severity}` }, SEV[f.severity] || f.severity), h("code", {}, f.file + (f.line ? `:${f.line}` : "")), h("p", {}, inline(f.issue)), f.suggestion && h("p", { className: "soft" }, "建议：", inline(f.suggestion))))];
-  const start = (s.role === "plan" && last && t.status === "waiting_plan") || (s.role === "check" && s.status === "failed" && last);
-  return fold2(s.id, start, head, body, s.body);
-}
-function by(t, s) {
-  return h("div", { className: `by ${s.body}` }, h("i", { className: "dot" }), `${NAMES[s.body]} · ${s.model ? modelName(s.body, bySlug(s.body) ? s.model.replace(/-(low|medium|high|xhigh|max)$/, "") : s.model) : ""} · ${span(t.ended - t.at)}${t.light && !t.options.chosen ? " · 任务简单，自动用了轻量模型" : ""}`,
-    iconButton("copy", "复制回答", act(async () => { await navigator.clipboard.writeText(s.text); toast("已复制"); }), { style: "padding:3px" }));
+  const who = s.body || "host", busy = s.status === "running", d = s.data || {};
+  const tag = t.mode === "council" && !t.each && s.role === "answer" && Object.entries(t.sources).find(([, b]) => b === s.body)?.[0];
+  const model = s.model ? modelName(s.body, bySlug(s.body) ? s.model.replace(/-(low|medium|high|xhigh|max)$/, "") : s.model) : "";
+  const meta = [model, s.ended && s.role !== "check" ? span(s.ended - s.started) : "", final && t.light && !t.options.chosen ? "任务简单，自动用了轻量模型" : ""].filter(Boolean).join(" · ");
+  const used = tools(s), findings = s.role === "review" ? d.findings || [] : [];
+  let body;
+  if (s.role === "route") body = h("p", {}, d.action ? `${ROUTED[d.action] || d.action}${d.action === "chat" && NAMES[d.who] ? `，交给 ${NAMES[d.who]}` : ""}${d.size === "light" ? "；事情简单，用轻量模型" : ""}。` : d.to?.length ? `这句话是接着对 ${d.to.map((b) => NAMES[b] || b).join("、")} 说的，交给${d.to.length > 1 ? "它们各自回答，不另外综合" : "它"}。` : d.size ? (d.size === "light" ? "这句话简单，主持人用轻量型号。" : "按正常难度处理。") : "", s.text && h("span", { className: "soft" }, `（${s.text}）`));
+  else if (busy) { const partial = ["plan", "draft", "review"].includes(s.role) ? "" : s.log.filter(([k]) => k === "text").map(([, x]) => x).join("\n\n"); body = partial ? stream(s.id, partial) : h("p", { className: "soft" }, tail(s) || "正在想……"); }
+  else if (s.status === "skipped") body = h("p", { className: "soft" }, s.text || "这一席缺席。");
+  else if (s.status === "cancelled") body = h("p", { className: "soft" }, "停下了。");
+  else if (["plan", "draft"].includes(s.role) && s.data) body = planView(d);
+  else if (s.role === "check") body = [h("p", {}, d.why || (s.status === "failed" ? "检查没通过。" : "检查通过。")), s.text && h("details", { className: "used", open: s.status === "failed" && final }, h("summary", {}, "看输出"), h("pre", { className: "out" }, s.text))];
+  else if (s.role === "shot") body = d.shots?.length ? [h("p", {}, `截了 ${d.shots.length} 张图，交给审查的人看。`), h("div", { className: "thumbs" }, d.shots.map((x) => thumb(x.path, x.label)))] : h("p", { className: "soft" }, s.text);
+  else if (s.role === "review") { const writer = t.steps.slice(0, t.steps.indexOf(s)).filter((x) => x.role === "build" && x.body).at(-1)?.body;
+    body = [h("p", {}, writer && writer !== s.body && h("span", { className: `at ${writer}` }, `@${NAMES[writer]} `), s.status === "failed" ? "没审完。" : findings.length ? `看完了，有 ${findings.length} 条意见。` : "看完了，没有发现问题。", d.summary && h("span", { className: "soft" }, inline(d.summary))),
+    findings.map((f) => h("div", { className: "finding" }, h("span", { className: `sev ${f.severity}` }, SEV[f.severity] || f.severity), h("code", {}, f.file + (f.line ? `:${f.line}` : "")), h("p", {}, inline(f.issue)), f.suggestion && h("p", { className: "soft" }, "建议：", inline(f.suggestion))))]; }
+  // 主持人把事情交出去的那一步：先是它说的理由，再明写它决定了什么，交出去的任务说明可以点开看
+  else if (s.role === "host" && HANDED[d.do]) { const seats = d.do === "council" ? Object.values(t.sources || {}).filter((b) => NAMES[b]) : [], at = (b) => h("span", { className: `at ${b}` }, `@${NAMES[b]} `);
+    body = [s.text && md(s.text), h("p", { className: "decide" }, h("b", {}, "决定："), d.do === "delegate" && NAMES[d.who] ? [at(d.who), "来答"] : seats.length ? [seats.map(at), "各自独立回答，回来由我综合"] : HANDED[d.do], d.do === "build" && d.simple ? "；事情小，走简化的流程" : "", d.do === "open" && d.task ? `：${d.task}` : "", "。"),
+    d.task && d.do !== "open" && h("details", { className: "used" }, h("summary", {}, "交出去的任务说明"), h("pre", { className: "out" }, d.task))]; }
+  else body = md(s.text || (s.status === "failed" ? "没完成。" : ""));
+  const aside = s.role === "route" || ["saver", "compact"].includes(s.role);
+  return say(who, s.title + (tag ? `（回答${tag}）` : ""), meta, [body,
+    used.length > 0 && s.role !== "route" && h("details", { className: "used" }, h("summary", {}, `${busy ? "正在用工具，已经用了" : "用了"} ${used.count} 次工具`), h("div", { className: "tools" }, used)), s.notes.map((n) => h("p", { className: "note" }, n))],
+    { busy, fold: aside ? "" : s.id, wide: final, cls: final ? "final" : aside ? "aside" : "",
+      extra: final && s.text && iconButton("copy", "复制回答", act(async () => { await navigator.clipboard.writeText(s.text); toast("已复制"); }), { style: "padding:3px" }) });
 }
 function changeCard(t) {
   const pending = !t.outcome && run.status === "ready", busy = !t.outcome && live(run);
@@ -404,42 +517,54 @@ function changeCard(t) {
     line && !busy && h("p", { className: `small ${tone}`, style: "margin-top:8px" }, line),
     !busy && !t.outcome && (t.open || []).map((f) => h("p", { className: "small", style: "margin-top:6px" }, h("b", {}, `${NAMES[f.by]}：`), inline(f.issue))),
     t.outcome ? h("p", { className: "soft small", style: "margin-top:8px" }, OUTCOME[t.outcome] + (t.branch ? `：${t.branch}` : "")) : pending && [h("p", { className: "small soft" }, "改动还在隔离副本里，你的项目没有动过。想再改就直接回复。"),
-      h("div", { className: "row" }, h("button", { className: "primary", onclick: does("apply", "已写入你的项目，还没有提交 git。") }, "应用到项目"), h("button", { onclick: does("branch") }, "存为分支"), h("span", { className: "grow" }),
+      h("div", { className: "row" }, h("button", { className: "primary", onclick: does("apply", run.shadow ? "已写入你的项目。" : "已写入你的项目，还没有提交 git。") }, "应用到项目"), !run.shadow && h("button", { onclick: does("branch") }, "存为分支"), h("span", { className: "grow" }),
         h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: "丢弃这次改动？", text: "你的项目不受影响。丢弃后仍能在这里查看改了什么。", ok: "丢弃", danger: true })) await api(`runs/${run.id}/discard`, {}); }) }, "丢弃"))]);
 }
 function needCard(t, last) {
   const again = () => api(`runs/${run.id}/send`, { mode: "auto", text: t.text, files: t.files.map(({ path }) => ({ path })), options: t.options.chosen ? t.options : {} });
   const fix = act(async () => {
-    if (t.need === "folder") {
+    if (t.need === "browser") S = await api("config", { browser: { control: true } });
+    else if (t.need === "folder") {
       const { path } = await api("pick-folder", { initial: "" });
       if (!path) return;
       await api(`runs/${run.id}/update`, { workspace: path });
     } else await api("workspace", { path: run.workspace, init: true });
     await again();
   });
-  return h("div", { className: "card" }, h("p", {}, t.error), last && !live(run) && h("div", { className: "row" }, h("button", { className: "primary", onclick: fix }, t.need === "folder" ? "选文件夹并继续" : "初始化 git 并继续")));
+  const plain = act(() => api(`runs/${run.id}/send`, { mode: "solo", text: t.text, files: t.files.map(({ path }) => ({ path })), options: t.options.chosen ? t.options : {} }));
+  return h("div", { className: "card" }, h("p", {}, t.error), last && !live(run) && h("div", { className: "row" }, h("button", { className: "primary", onclick: fix }, { folder: "选文件夹并继续", browser: "打开这个功能并继续" }[t.need] || "初始化 git 并继续"),
+    t.need === "browser" && h("button", { onclick: plain }, "不打开，直接回答")));
 }
-function turnView(t, last) {
+/** 返回这一轮要显示的一组节点。old：上一次画出来的消息（编号 → 节点），内容没变的直接沿用。 */
+function turnView(t, last, old) {
+  const msg = (s, fin) => keep(old, "s" + s.id, JSON.stringify([s, fin, t.mode, t.sources, t.light, t.options.chosen]), () => stepMsg(t, s, fin));
+  // 这一轮是哪种做法。会审：交给主持人安排的，几家各自回答，主持人综合。你自己 @ 了几家的不算会审：它们各自回答就完了。
+  const kind = t.direct ? (t.mode === "build" ? "点名直接做" : "") : t.mode === "council" ? (t.each ? "点名，各自回答" : S.config.workflow.flow === "host" ? "会审" : MODES.council) : MODES[t.mode];
   const steps = t.steps.filter((s) => !["user", "route"].includes(s.role)), out = [h("div", { className: "user", id: "t-" + t.id },
-    t.files.length > 0 && h("span", { className: "files" }, t.files.map((f) => f.image ? thumb(f.path, f.name) : h("button", { className: "chip", title: "在右侧查看", onclick: () => viewFile("file", f.path) }, icon("file", 14), h("span", {}, f.name)))), h("div", {}, t.text), MODES[t.mode] && h("small", {}, MODES[t.mode]))];
-  if (t.mode === "open") { out.push(h("p", {}, t.result, "　", h("button", { onclick: () => showPage(t.open) }, "再打开一次"))); return h("article", {}, out); }
-  const routing = t.steps.find((s) => s.role === "route");
-  if (routing?.status === "running") out.push(h("div", { className: "by" }, h("i", { className: "mark busy" }), "正在看你想做什么"));
-  const final = t.mode === "solo" ? steps[0] : t.mode === "council" ? steps.find((s) => s.role === "synth") || (t.verdict === "alone" ? steps.find((s) => s.body === t.lead && s.text) : null) : steps.filter((s) => s.role === "build" && s.status === "done").at(-1);
-  if (t.mode === "solo" && final) {
-    const used = tools(final), text = final.text || final.log.filter(([k]) => k === "text").map(([, x]) => x).join("\n\n");
-    if (final.status === "running" && !text) out.push(h("div", { className: `by ${final.body}` }, h("i", { className: "mark busy" }), final.body ? `${NAMES[final.body]} 正在想` : "正在准备"));
-    if (used.length || final.notes.length) out.push(fold2(final.id, false, [`${final.status === "running" ? "正在使用工具，已" : "用了"} ${used.length} 次工具`], [final.notes.map((n) => h("p", { className: "note" }, n)), h("div", { className: "tools" }, used)]));
-    if (text) out.push(h("div", { className: "answer" }, md(text)));
-  } else {
-    for (const s of t.steps) if (s.role !== "route") if (s !== final || s.status === "running" || t.mode === "build") out.push(stepView(t, s, s === t.steps.at(-1)));
-    if (final?.status === "done" && !(t.mode === "build" && t.status === "running")) out.push(h("div", { className: "answer" }, md(final.text)));
-    if (t.verdict === "alone") out.push(h("p", { className: "warn small" }, "这次只有一家在场，没有形成会审。"));
-    if (t.verdict === "empty") out.push(h("p", { className: "warn small" }, "主笔没有改动任何文件。"));
+    t.files.length > 0 && h("span", { className: "files" }, t.files.map((f) => f.image ? thumb(f.path, f.name) : h("button", { className: "chip", title: "在右侧查看", onclick: () => viewFile("file", f.path) }, icon("file", 14), h("span", {}, f.name)))), h("div", {}, t.text), h("span", { className: "under" }, h("button", { className: "undo", title: "把这条消息和它后面的内容从对话里移走，原话回到输入框", onclick: () => retract(t) }, "撤回"), kind && h("small", {}, kind)))];
+  if (t.mode === "open") { for (const s of t.steps) if (s.role === "host") out.push(msg(s, false)); // 是主持人决定打开的话，它的理由也摆出来
+    out.push(h("p", {}, t.result, "　", h("button", { onclick: () => showPage(t.open) }, "再打开一次"))); return out; }
+  // 最后交给你的那句话：直答是那一个回答，会审是综合，协作开发和操作浏览器是最后一次动手的回复。
+  const final = t.mode === "council" ? steps.find((s) => s.role === "synth") || (t.verdict === "alone" ? steps.find((s) => s.body === t.lead && s.text) : null)
+    : t.mode === "build" ? steps.filter((s) => s.role === "host" && s.title === "交代" && s.status === "done").at(-1) || steps.filter((s) => s.role === "build" && s.status === "done").at(-1) : steps.at(-1);
+  const group = !["solo", "auto"].includes(t.mode); // 几家一起干活的轮次，把谁判断的、谁干了什么都摆出来
+  for (const s of t.steps) {
+    if (s.role === "route" && !group && s.status !== "running") continue; // 一问一答的时候，“交给谁”这句就不占地方了
+    // 各自回答的那种，每一家的回答都是给你的结果，都默认展开
+    out.push(msg(s, (t.each ? s.role === "answer" : s === final) && s.status === "done" && !(t.mode === "build" && t.status === "running")));
   }
-  if (t.ended && final?.text) out.push(by(t, final));
+  if (t.verdict === "alone") out.push(h("p", { className: "warn small" }, "这次只有一家在场，没有形成会审。"));
+  if (t.verdict === "empty") out.push(h("p", { className: "warn small" }, "主笔没有改动任何文件。"));
+  if (t.ended && group && t.steps.length > 2) out.push(h("p", { className: "small soft", style: "margin:4px 0 0 45px" }, `这一轮一共用了 ${span(t.ended - t.at)}。`));
   if (t.changed.length && t.status !== "running") out.push(changeCard(t));
   if (t.status === "waiting_plan") out.push(h("div", { className: "card" }, h("p", {}, "计划可以吗？想改就直接在下面回复。"), h("div", { className: "row" }, h("button", { className: "primary", onclick: act(() => api(`runs/${run.id}/plan`, { approve: true })) }, "按计划开工"))));
+  if (t.status === "waiting_site") { const pick = (choice) => act(() => api(`runs/${run.id}/site`, { choice })); out.push(t.ask_do
+    ? h("div", { className: "card" }, h("p", { className: "warn" }, t.ask_always ? "它想用一个插件里的工具，同意吗？" : "它准备做一件可能收不回来的事，同意吗？"), h("p", { style: "margin-top:8px; white-space:pre-wrap" }, t.ask_do),
+      h("p", { className: "small soft", style: "margin-top:8px" }, t.ask_always ? "同意后，这个对话里它再用这个工具就不问了。两分钟不选就当不同意。" : "可以先在右侧的浏览器里看一眼它填的内容。同意只管这一下；两分钟不选就当不同意。"),
+      h("div", { className: "row" }, h("button", { className: "primary", onclick: pick("once") }, "同意"), t.ask_always && h("button", { onclick: pick("always") }, "以后都允许这个工具"), h("button", { onclick: pick("deny") }, "不同意")))
+    : h("div", { className: "card" }, h("p", { className: "warn" }, `它要在 ${t.ask_site} 上替你操作，允许吗？`),
+      h("p", { className: "small soft", style: "margin-top:8px" }, "允许后，它能读这个网站上的页面，在上面点击和输入，你在右侧能看到每一步。保存、提交这类收不回来的操作，点之前会再问你一次；登录、输密码、付款、下单它不会代做。两分钟不选就当不允许。"),
+      h("div", { className: "row" }, h("button", { className: "primary", onclick: pick("once") }, "这次允许"), h("button", { onclick: pick("always") }, "一直允许这个网站"), h("button", { onclick: pick("deny") }, "不允许")))); }
   if (t.status === "waiting_quota") out.push(h("div", { className: "card" }, h("p", { className: "warn", style: "white-space:pre-wrap" }, t.ask), h("p", { className: "small soft", style: "margin-top:8px" }, "继续会接着用它的额度；停下的话，已经做好的部分会留着。也可以等额度重置后再继续。"),
     h("div", { className: "row" }, h("button", { className: "primary", onclick: act(() => api(`runs/${run.id}/go-on`, {})) }, "继续"), h("button", { onclick: act(() => api(`runs/${run.id}/cancel`, {})) }, "停下"))));
   if (t.status === "cancelled") out.push(h("p", { className: "soft small" }, "已停止。"));
@@ -447,11 +572,11 @@ function turnView(t, last) {
   if (t.need) out.push(needCard(t, last)); // 缺文件夹或 git，补上就能接着做，不算出错
   else if (t.error) out.push(h("p", { className: "bad", style: "white-space:pre-wrap;margin-top:8px" }, t.error));
   out.push(...t.notes.map((n) => h("p", { className: "note" }, n)));
-  if (last && t.status === "done" && !t.rating && t.lead) {
+  if (last && t.status === "done" && !t.rating && t.lead && !t.each) { // 几家各自回答的那种不问“谁表现如何”，问了也不知道是在评谁
     const vote = (v) => act(() => api(`runs/${run.id}/rate`, { turn: t.id, rating: v }));
     out.push(h("div", { className: "card rate" }, h("span", { className: "grow" }, `${NAMES[t.lead]} 这次表现如何？`), [["bad", "差"], ["ok", "一般"], ["good", "好"]].map(([v, x]) => h("button", { className: "plain", onclick: vote(v) }, x)), iconButton("close", "不评价", vote("skip"))));
   }
-  return h("article", {}, out);
+  return out.flat(9).filter(Boolean);
 }
 function drawTurns() {
   const box = $("scroll"), host = $("turns"), end = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -460,16 +585,43 @@ function drawTurns() {
   const next = run.turns.map((t, i) => {
     const last = i === run.turns.length - 1, sig = JSON.stringify([t, last, t.changed.length ? run.status : ""]);
     let node = old.get(t.id);
-    if (!node || node.sig !== sig) { node = Object.assign(turnView(t, last), { sig }); node.dataset.id = t.id; }
-    return node;
+    if (node?.sig === sig) return node;
+    // 这一轮有变化：只动变了的那几条消息，别的节点留在原处
+    const said = node && new Map([...node.children].filter((c) => c.dataset.key).map((c) => [c.dataset.key, c])), kids = turnView(t, last, said);
+    if (node) place(node, kids); else { node = h("article", {}, kids); node.dataset.id = t.id; }
+    return Object.assign(node, { sig });
   });
   const top = box.scrollTop;
-  host.replaceChildren(...next);
+  place(host, next);
   box.scrollTop = end ? box.scrollHeight : top;
 }
+// 撤回一条消息：它和它后面的全部内容从对话里移走，原话（连同附件）回到输入框，可以改了再发。还在跑的那一轮会先停下。
+// 只撤最后一轮、没碰过文件、也没在跑的，不用问，直接撤——反正发下一条之前都能恢复；别的情况先说清楚会发生什么。
+let pulled = null; // 刚撤回放进输入框的那句话，恢复时如果没动过就顺手清掉
+const retract = act(async (t) => {
+  const at = run.turns.findIndex((x) => x.id === t.id), gone = run.turns.slice(at), busy = live(run), pending = run.status === "ready", landed = gone.filter((x) => ["applied", "branched"].includes(x.outcome)).length;
+  if (at < 0) return;
+  const say = [gone.length > 1 ? `这条消息和它后面的内容（一共 ${gone.length} 轮）会从对话里移走，原话回到输入框。` : "这条消息和它的回答会从对话里移走，原话回到输入框。",
+    busy && "正在进行的这一轮会先停下。", pending && "还没应用的改动会退回到这条消息之前的样子。", landed > 0 && `其中有 ${landed} 轮的改动已经应用到项目或存成了分支，撤回不会动你的文件。`,
+    "已经花掉的额度、记进项目笔记的内容、模型在浏览器里做过的操作撤不回来。发下一条消息之前可以点“恢复”。"].filter(Boolean).join("\n");
+  if ((gone.length > 1 || busy || pending || landed) && !(await ask({ title: "撤回这条消息？", text: say, ok: "撤回", danger: true }))) return;
+  const id = run.id, got = await api(`runs/${id}/retract`, { turn: t.id }), d = drafts.get(id), box = document.querySelector(".composer textarea");
+  if (!d || !box || run?.id !== id) return;
+  box.value = box.value.trim() ? `${got.text}\n${box.value}` : got.text;
+  for (const x of got.files) if (!d.files.some((y) => y.path === x.path)) d.files.push({ ...x, thumb: "" });
+  pulled = { id, text: box.value, files: got.files.map((x) => x.path) };
+  box.dispatchEvent(new Event("input")); dock.draw(); box.focus();
+});
+const restore = act(async () => {
+  const id = run.id, d = drafts.get(id), box = document.querySelector(".composer textarea");
+  await api(`runs/${id}/restore`, {});
+  if (pulled?.id === id && d && box && box.value === pulled.text) { box.value = ""; d.files = d.files.filter((x) => !pulled.files.includes(x.path)); box.dispatchEvent(new Event("input")); dock.draw(); }
+  pulled = null;
+});
 function drawLines() {
-  const others = S.runs.filter((r) => r.status === "running" && r.id !== run?.id), q = run?.queue || [];
-  $("lines").replaceChildren(...[others.length > 0 && h("div", { className: "line" }, h("i", { className: "mark busy" }), h("span", { className: "grow" }, `另有 ${others.length} 个对话正在进行`), h("button", { onclick: () => open(others[0].id) }, "去看看")),
+  const others = S.runs.filter((r) => r.status === "running" && r.id !== run?.id), q = run?.queue || [], cut = run?.cut;
+  $("lines").replaceChildren(...[cut && h("div", { className: "line" }, h("span", { className: "grow", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, `已撤回 ${cut.count} 轮：${cut.text}`), h("small", {}, "发下一条消息后就不能恢复了"), h("button", { onclick: restore }, "恢复")),
+    others.length > 0 && h("div", { className: "line" }, h("i", { className: "mark busy" }), h("span", { className: "grow" }, `另有 ${others.length} 个对话正在进行`), h("button", { onclick: () => open(others[0].id) }, "去看看")),
     ...q.map((m) => h("div", { className: "line" }, h("span", { className: "grow", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, `${live(run) ? "排队中" : "没有发送"}：${m.text}`), h("button", { onclick: act(() => api(`runs/${run.id}/unqueue`, { message: m.id })) }, "移除"))),
     q.length > 0 && !live(run) && h("div", { className: "line" }, h("button", { onclick: act(() => api(`runs/${run.id}/flush`, {})) }, "继续发送"))].filter(Boolean));
 }
@@ -530,7 +682,7 @@ function drawPanel() {
   if (panel === "web") return drawWeb(site).catch((e) => toast(e.message));
   if (panel === "diff") return drawDiff(body).catch((e) => toast(e.message));
   const jump = (id) => () => $(id)?.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
-  const mark = (x) => (x === "running" ? h("i", { className: "mark busy" }) : icon({ failed: "close", cancelled: "stop", skipped: "close", waiting_plan: "more", waiting_quota: "more" }[x] || "check", 14));
+  const mark = (x) => (x === "running" ? h("i", { className: "mark busy" }) : icon({ failed: "close", cancelled: "stop", skipped: "close", waiting_plan: "more", waiting_quota: "more", waiting_site: "more" }[x] || "check", 14));
   body.replaceChildren(h("div", { className: "toc" }, run.turns.map((t) => [h("button", { onclick: jump("t-" + t.id) }, h("span", {}, t.text)), t.mode !== "solo" && t.steps.filter((s) => !["user", "route"].includes(s.role)).map((s) => h("button", { className: "sub", onclick: jump("t-" + t.id) }, mark(s.status), h("span", {}, `${s.title}${s.body ? ` · ${NAMES[s.body]}` : ""}`)))])));
 }
 // 按对话里的要求打开网页。没有桌面外壳时，外部网站交给系统浏览器。
@@ -542,7 +694,37 @@ const started = Date.now() / 1000, shownPages = new Set();
 function followOpen() {
   const t = run.turns.at(-1);
   // 只对刚发生的生效；翻看旧对话时不会突然跳出网页。
-  if (t?.open && t.status === "done" && t.ended > started && Date.now() / 1000 - t.ended < 15 && !shownPages.has(t.id)) { shownPages.add(t.id); showPage(t.open); }
+  if (t?.mode === "open" && typeof t.open === "string" && t.open && t.status === "done" && t.ended > started && Date.now() / 1000 - t.ended < 15 && !shownPages.has(t.id)) { shownPages.add(t.id); showPage(t.open); }
+}
+// —— 每一家自己的页面 ——
+// 几家同时看网页时各开各的一页，叠在右侧浏览器的同一块地方：标签切到谁就把谁放到最上面，压在下面的照样在跑，互不干扰。
+// “我的页面”是你自己看的那一页；只有一家在替你操作时，它用的也是这一页，这样它能接着你正在看的页面往下做。
+const agentPages = (host) => [...host.querySelectorAll(".stage webview[data-page]")];
+function showTab(host, key) {
+  const list = agentPages(host), tabs = host.querySelector(".tabs");
+  for (const v of list) v.classList.toggle("front", v.dataset.page === key);
+  host.classList.toggle("watching", !!key);
+  tabs.hidden = !list.length;
+  tabs.replaceChildren(...[h("button", { "aria-pressed": String(!key), onclick: () => showTab(host, "") }, "我的页面"),
+    ...list.map((v) => h("button", { className: v.dataset.page, "aria-pressed": String(v.dataset.page === key), title: "它自己开的页面，点开可以看它在做什么", onclick: () => showTab(host, v.dataset.page) }, h("i", { className: "dot" }), `${NAMES[v.dataset.page] || v.dataset.page} 的页面`)),
+    key && h("span", { className: "small soft grow", style: "text-align:right" }, "这一页由它操作，你只看")].filter(Boolean));
+}
+/** 取这一家的页面。给了 url 就打开它（没有这一页就新开一页）；没给就只是取，没有就返回空。 */
+function agentPage(host, key, url) {
+  const stage = host.querySelector(".stage");
+  let v = stage.querySelector(`webview[data-page="${key}"]`);
+  if (!url) return v;
+  const part = host.origin && url.startsWith(host.origin + "/") ? "preview" : "persist:web"; // 项目网页和外部网站各用各的会话，和“我的页面”一样
+  if (v && v.partition !== part) { v.remove(); v = null; }
+  if (v) { delete v.dataset.ready; v.loadURL(url).catch(() => {}).then(() => (v.dataset.ready = "1")); return v; }
+  v = document.createElement("webview");
+  v.dataset.page = key; v.title = `${NAMES[key] || key} 的页面`;
+  v.setAttribute("partition", part); v.setAttribute("allowpopups", "");
+  v.addEventListener("dom-ready", () => (v.dataset.ready = "1"));
+  v.setAttribute("src", url);
+  stage.append(v);
+  showTab(host, agentPages(host).find((p) => p.classList.contains("front"))?.dataset.page || key); // 你正看着别家的页面就不打断，否则把新开的这一页亮出来
+  return v;
 }
 // 内置浏览器。网页放在独立来源的 iframe 里，脚本碰不到星枢本身。
 let web = { run: "", url: "", stamp: "" };
@@ -578,7 +760,7 @@ async function drawWeb(host) {
   const shown = (u) => (info.origin && u.startsWith(info.origin + "/") ? decodeURIComponent(u.slice(info.origin.length + 1)) : u);
   const load = (u) => { web = { ...web, run: id, url: u }; host.querySelector(".addr").value = shown(u); host.querySelector(".blank").hidden = !!u;
     // 每次都换新的 iframe：打开过禁止嵌入的网址后，旧的那个会一直白屏。
-    const old = host.querySelector("iframe, webview"), own = !!info.origin && u.startsWith(info.origin + "/");
+    const old = host.querySelector("iframe, webview:not([data-page])"), own = !!info.origin && u.startsWith(info.origin + "/");
     if (old?.tagName === "WEBVIEW" && u && old.partition === (own ? "preview" : "persist:web")) { old.loadURL(u).catch(() => {}); return; }
     old?.remove();
     if (!u) return;
@@ -597,6 +779,7 @@ async function drawWeb(host) {
         host.querySelector(".go-next").disabled = !frame.canGoForward();
       };
       for (const name of ["did-navigate", "did-navigate-in-page", "did-stop-loading"]) frame.addEventListener(name, moved);
+      frame.addEventListener("dom-ready", () => (frame.dataset.ready = "1"));
       frame.addEventListener("did-start-loading", () => host.classList.add("loading"));
       frame.addEventListener("did-stop-loading", () => host.classList.remove("loading"));
       frame.addEventListener("did-fail-load", (e) => { if (e.isMainFrame && e.errorCode !== -3) toast(`打不开 ${e.validatedURL}（${e.errorDescription}）`); });
@@ -614,8 +797,8 @@ async function drawWeb(host) {
       else if (window.shell && !/\.html?$/i.test(v) && !host.pages.includes(v)) load("https://www.bing.com/search?q=" + encodeURIComponent(v));
       else host.origin ? load(host.origin + "/" + v.split("/").map(encodeURIComponent).join("/")) : toast("先选项目，或者输入完整网址");
     };
-    const view = () => host.querySelector("webview");
-    host.append(h("div", { className: "nav" }, window.shell && [iconButton("back", "网页后退", () => view()?.goBack(), { disabled: true, className: "ib go-back" }), iconButton("forward", "网页前进", () => view()?.goForward(), { disabled: true, className: "ib go-next" })],
+    const view = () => host.querySelector("webview:not([data-page])");
+    host.append(h("div", { className: "tabs", hidden: true }), h("div", { className: "nav" }, window.shell && [iconButton("back", "网页后退", () => view()?.goBack(), { disabled: true, className: "ib go-back" }), iconButton("forward", "网页前进", () => view()?.goForward(), { disabled: true, className: "ib go-next" })],
       iconButton("reload", "刷新", () => { if (view()) view().reload(); else if (web.url) load(web.url); }),
       h("input", { className: "addr", spellcheck: false, "aria-label": "网址或网页文件", placeholder: window.shell ? "输入网址、搜索内容，或 localhost:5173" : "输入 localhost:5173，或项目里的网页文件", onkeydown: (e) => { if (e.key === "Enter") enter(); } }),
       iconButton("down", "项目里的网页", (e) => menu(e.currentTarget, host.pages.length ? host.pages.map((p) => ({ label: p, checked: web.url === `${host.origin}/${p.split("/").map(encodeURIComponent).join("/")}`, run: () => load(`${host.origin}/${p.split("/").map(encodeURIComponent).join("/")}`) })) : ["项目里还没有网页文件"], { align: "right", wide: true })),
@@ -663,9 +846,21 @@ function drawHome() {
   paintHome ||= sky(canvas, { full: false });
   paintHome({ bodies: stars(), live: S.bodies.filter((b) => b.busy).map((b) => ({ body: b.id })), says: {} });
 }
+// 首页那句问话：每次回到首页换一句，不和上一句重复。前面几句什么时候都能说，后面的看钟点（看钟点的多放一份，更容易轮到）。
+const HELLOS = ["这次要做什么？", "今天想做点什么？", "有什么要交给我们的？", "想到什么，直接说。", "这次派谁上场？", "说吧，我来安排。", "又有新点子了？", "从哪件事开始？"];
+let asked = "";
+function ask1() {
+  const hr = new Date().getHours(), timed = hr < 5 ? ["这么晚还没睡，要做什么？", "夜深了，还有什么要做？"] : hr < 9 ? ["早上好，先做哪件？"] : hr < 12 ? ["上午好，从哪件开始？"] : hr < 14 ? ["中午好，要做点什么？"] : hr < 18 ? ["下午好，接着做什么？"] : hr < 23 ? ["晚上好，这次要做什么？"] : ["夜深了，还有什么要做？"];
+  const all = [...HELLOS, ...timed, ...timed].filter((x) => x !== asked);
+  return (asked = all[Math.floor(Math.random() * all.length)]);
+}
 function newPage() {
   dock = composer("new");
-  $("main").replaceChildren(head(""), h("div", { className: "home" }, canvas, h("div", { className: "home-in" }, h("h2", {}, "这次要做什么？"), h("div", { className: "dock" }, h("div", { id: "lines" }), dock.el), h("div", { id: "home-more" }))));
+  const cast = h("div", { className: "cast", "aria-hidden": "true" }, ["claude", "gpt", "gemini", "deepseek"].map((who, i) => h("img", { className: `stand s${i}`, src: `/avatars/stand-${who}.png`, alt: "", draggable: false, onerror: (e) => e.target.remove() })));
+  // 鼠标在首页上移动时，告诉立绘它在哪（-1 到 1），样式里据此把立绘错开一点；系统设了“减少动态效果”就不动。
+  const lean = (x, y) => { cast.style.setProperty("--px", x.toFixed(3)); cast.style.setProperty("--py", y.toFixed(3)); };
+  const follow = (e) => { if (matchMedia("(prefers-reduced-motion: reduce)").matches) return; const box = e.currentTarget.getBoundingClientRect(); lean((e.clientX - box.left) / box.width * 2 - 1, (e.clientY - box.top) / box.height * 2 - 1); };
+  $("main").replaceChildren(head(""), h("div", { className: "home", onpointermove: follow, onpointerleave: () => lean(0, 0) }, canvas, cast, h("div", { className: "home-in" }, h("div", { className: "dock" }, h("div", { id: "lines" }), h("div", { className: "perch" }, h("div", { className: "greet" }, h("span", { className: "peek" }, h("img", { className: "mascot", src: "/avatars/bust-host.png", alt: "", draggable: false, onerror: (e) => e.target.parentElement.remove() })), h("h2", {}, ask1())), dock.el)), h("div", { id: "home-more" }))));
   run = null;
   drawLines(); drawPanel(); drawHome(); dock.focus();
 }
@@ -711,23 +906,27 @@ addEventListener("drop", (e) => { if (route.page === "library" && e.dataTransfer
 let exam = null; // 最近一次对比结果，切换页面后还能看到
 const KEY_PAGE = "https://platform.deepseek.com/api_keys";
 function routerCard() {
-  const d = S.deepseek, on = S.config.workflow.router === "deepseek", use = (router) => act(async () => { S = await api("config", { workflow: { router } }); pluginsPage(); });
+  const d = S.deepseek, on = S.config.workflow.router === "deepseek", hosted = S.config.workflow.flow === "host", use = (router) => act(async () => { S = await api("config", { workflow: { router } }); pluginsPage(); });
   const fill = act(async () => {
     const v = await ask({ title: "填写 DeepSeek 的 API key", text: "加密后只存在这台电脑上，填完后界面也看不到原文。不要把 key 发到任何聊天里。", ok: "保存", fields: [{ label: "API key", hint: "sk-…", secret: true }] });
     if (v) { S = await api("deepseek", { key: v[0] }); exam = null; pluginsPage(); }
   });
-  const test = act(async (e) => { e.currentTarget.textContent = "正在考 10 道题……"; try { exam = await api("deepseek", { exam: true }); S = await api("state"); } finally { pluginsPage(); } });
+  const test = act(async (e) => { e.currentTarget.textContent = "正在考十几道题……"; try { exam = await api("deepseek", { exam: true }); S = await api("state"); } finally { pluginsPage(); } });
   return h("section", { className: "card" }, h("div", { className: "row" }, h("i", { className: `dot ${on && !d.note ? "" : "off"}`, style: "--c:var(--deepseek)" }), h("h3", {}, "DeepSeek"),
-      h("span", { className: "soft small grow" }, !d.key ? "没有填 key，现在由 Claude 判断意图" : d.note ? `${d.note}，暂时由 Claude 判断` : on ? "正在负责判断意图" : "key 已保存，没有启用"),
+      h("span", { className: "soft small grow" }, hosted ? (!d.key ? "没有填 key，现在不做预检" : d.note ? `${d.note}，暂时不做预检` : on ? "正在负责预检：是不是接着说、简单还是复杂" : "key 已保存，没有启用")
+        : !d.key ? "没有填 key，现在由 Claude 判断意图" : d.note ? `${d.note}，暂时由 Claude 判断` : on ? "正在负责判断意图" : "key 已保存，没有启用"),
       d.key ? h("button", { onclick: test }, on ? "重新对比" : "对比并启用") : h("button", { onclick: fill }, "填写 key"),
       d.key && h("button", { onclick: use(on ? "claude" : "deepseek") }, on ? "停用" : "直接启用")),
-    h("p", { className: "small soft" }, "只用来判断你想做什么、该由谁来做，不写代码也不参加会审。出错或余额用完时自动换回 Claude。会发给它：你这句话、最近两轮对话的开头、附件和项目里网页的文件名；不发文件内容、代码和本机路径。"),
+    h("p", { className: "small soft" }, hosted ? "现在是主持人方式：DeepSeek 只做预检。你没写 @ 时，它先看一眼这句话是不是接着对上一轮回答的那一家（或那几家）说的，是就替你补上 @；再看这句话简单还是复杂，简单的话主持人用轻量型号。判错了对话里看得到，加上 @ 再说一遍就行。它不写代码也不参加会审，出错或余额用完时就不预检。会发给它：你这句话、附件的文件名；上一轮是点名回答的时候，再加上那一轮你的话和回答的开头（去掉代码和本机路径）。不发文件内容。"
+      : "只用来判断你想做什么、该由谁来做，不写代码也不参加会审。出错或余额用完时自动换回 Claude。会发给它：你这句话、最近两轮对话的开头、附件和项目里网页的文件名；不发文件内容、代码和本机路径。"),
     !d.key && h("p", { className: "setup small" }, "先在 DeepSeek 网站注册、充值，新建一个 key，再回来填写。 ", h("button", { onclick: act(() => api("open-url", { url: KEY_PAGE })) }, "打开网站")),
     exam && h("div", { className: "small" }, h("p", { className: exam.enabled ? "good" : "warn" }, exam.error ? `没考成：${exam.error}。继续由 Claude 判断。` : `对了 ${exam.right}/${exam.total}，平均 ${exam.seconds} 秒（Claude 平均要 2 秒多）。${exam.enabled ? "已启用。" : "没有全对，先不启用。"}`),
       exam.rows.filter((r) => !r.ok && !exam.error).map((r) => h("p", { className: "soft" }, `“${r.text}” 判断成了 ${r.got || r.error}`))),
     d.key && h("div", { className: "row" }, h("button", { onclick: fill }, "更换 key"), h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: "删除保存的 key？", text: "会从这台电脑上删掉，并换回 Claude 判断。DeepSeek 网站上的 key 不受影响。", ok: "删除", danger: true })) { S = await api("deepseek", { delete: true }); exam = null; pluginsPage(); } }) }, "删除 key")));
 }
-function pluginsPage() {
+// 技能、插件、DeepSeek 这几块改完以后要重画的地方：它们现在都在面板的“配置”里。
+const pluginsPage = () => { conf?.ext(); conf?.slide(); };
+function skillCards() {
   const edit = (s) => act(async () => {
     const v = await ask({ title: s ? `编辑 /${s.name}` : "新建技能", text: s ? "" : "写一段常用的要求，以后在输入框里打 / 就能用。", ok: "保存", fields: [{ label: "名字", value: s?.name, hint: "例如 周报" }, { label: "内容", value: s?.text, rows: 7 }] });
     if (!v) return;
@@ -735,14 +934,38 @@ function pluginsPage() {
     if (s && s.name !== v[0].trim()) S = await api("skills", { name: s.name, delete: true });
     pluginsPage();
   });
-  page("模型与技能", "接入的模型，以及你自己的技能。", S.bodies.map((b) => {
-    const out = h("p", { className: "small soft", hidden: true });
-    return h("section", { className: `card ${b.id}` }, h("div", { className: "row" }, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("h3", {}, b.label), h("span", { className: "soft small grow" }, stateText(b)),
-      ["cooling", "login", "missing", "reserve"].includes(b.state) && h("button", { onclick: act(async () => { S = await api(`bodies/${b.id}/wake`, {}); render(); }) }, "重新检测"),
-      h("button", { onclick: act(async () => { out.hidden = false; out.textContent = "正在发一句最短的话……"; const r = await api(`bodies/${b.id}/test`, {}); out.textContent = r.ok ? `通了，用时 ${r.seconds} 秒，回复：${r.text}` : `没通：${r.error}`; }) }, "试一句")), out,
-      ["missing", "login"].includes(b.state) && h("p", { className: "setup" }, "还不能用。 ", h("button", { onclick: () => go("#/setup") }, "打开配置向导")));
-  }), h("div", { className: "row", style: "margin-top:12px" }, h("button", { onclick: () => go("#/setup") }, "配置向导")), routerCard(), h("div", { className: "row", style: "margin-top:28px" }, h("h3", { className: "grow" }, "技能"), h("button", { onclick: edit(null) }, "新建技能")),
-    S.skills.map((s) => h("section", { className: "card" }, h("div", { className: "row" }, h("b", { className: "grow" }, "/" + s.name), h("button", { onclick: edit(s) }, "编辑"), h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: `删除 /${s.name}？`, ok: "删除", danger: true })) { S = await api("skills", { name: s.name, delete: true }); pluginsPage(); } }) }, "删除")), h("p", { className: "soft", style: "white-space:pre-wrap" }, s.text.trim()))));
+  return [h("div", { className: "row" }, h("h3", { className: "grow" }, "技能"), h("button", { onclick: edit(null) }, "新建技能")),
+    !S.skills.length && h("p", { className: "small soft" }, "还没有技能。技能是你常说的一段要求，比如“按周报的格式整理”，存下来以后在输入框里打 / 就能用。"),
+    S.skills.map((s) => h("section", { className: "card" }, h("div", { className: "row" }, h("b", { className: "grow" }, "/" + s.name), h("button", { onclick: edit(s) }, "编辑"), h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: `删除 /${s.name}？`, ok: "删除", danger: true })) { S = await api("skills", { name: s.name, delete: true }); pluginsPage(); } }) }, "删除")), h("p", { className: "soft", style: "white-space:pre-wrap" }, s.text.trim())))];
+}
+// —— 插件 —— 用户登记的 MCP 服务。星枢自己连上它，再把工具转接给三家。
+const ASKS = { first: "会改东西的工具，第一次用时问我", always: "每次调用都问我", never: "不用问" };
+function pluginCards() {
+  const send = (body) => act(async () => { S = await api("plugins", body); pluginsPage(); });
+  const edit = (p) => act(async () => {
+    const v = await ask({ title: p ? `修改插件 ${p.name}` : "添加插件", ok: "保存并连接",
+      text: "插件是一个 MCP 服务。填它的启动命令，或者直接粘贴它说明里的那段 JSON。保存后星枢会启动它，看它提供了哪些工具。插件是在你电脑上运行的程序，只装你信得过的。",
+      fields: [...(p ? [] : [{ label: "名字（小写字母、数字、下划线；粘贴 JSON 时可以不填）", hint: "例如 files" }]),
+        { label: "启动命令，或者 JSON 配置", value: p?.line || "", rows: 3, hint: "例如 npx -y @modelcontextprotocol/server-filesystem D:\\资料" },
+        { label: `密钥等环境变量，每行一个“名字=值”。加密后存在本机，保存后看不到原文${p?.env.length ? `。现在有：${p.env.join("、")}。留空表示不改` : ""}`, rows: 3, hint: "GITHUB_TOKEN=……" }] });
+    if (!v) return;
+    const [line, vars] = v.slice(-2), env = Object.fromEntries(vars.split("\n").map((l) => l.trim()).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]));
+    S = await api("plugins", { name: (p ? p.name : v[0]).trim(), line, ...(vars.trim() ? { env } : {}) });
+    pluginsPage();
+  });
+  const said = (p) => ({ ok: `已连接，${p.tools.length} 个工具`, error: "没连上", unknown: "正在连接……", off: "已停用" }[p.state]);
+  return [h("div", { className: "row" }, h("h3", { className: "grow" }, "插件"), h("button", { onclick: edit(null) }, "添加插件")),
+    !S.plugins.length && h("p", { className: "small soft" }, "还没有插件。插件能给三家模型加上新的工具，比如读某个文件夹、查数据库、连你常用的服务。它们用的是通用的 MCP 格式，网上能找到很多现成的。"),
+    S.plugins.map((p) => h("section", { className: "card" }, h("div", { className: "row" }, h("i", { className: `dot ${p.state === "ok" ? "" : "off"}`, style: p.state === "ok" ? "background:var(--good)" : "" }), h("b", {}, p.name), h("span", { className: "soft small grow", role: "status" }, said(p)),
+      p.enabled && h("button", { onclick: send({ name: p.name, test: true }) }, "重新连接"), h("button", { onclick: edit(p) }, "修改"),
+      h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: `删除插件 ${p.name}？`, text: "它的密钥也会一起删掉。", ok: "删除", danger: true })) { S = await api("plugins", { name: p.name, delete: true }); pluginsPage(); } }) }, "删除")),
+      h("p", { className: "small soft", style: "word-break:break-all" }, p.line, p.env.length > 0 && `　密钥：${p.env.join("、")}`),
+      p.error && h("p", { className: "small warn", style: "word-break:break-word" }, p.error),
+      h("div", {}, h("label", { className: "check" }, h("input", { type: "checkbox", checked: p.enabled, onchange: (e) => send({ name: p.name, enabled: e.target.checked })() }), "启用"),
+        h("label", { className: "check" }, h("input", { type: "checkbox", checked: p.build, onchange: (e) => send({ name: p.name, build: e.target.checked })() }), "写代码的那一步也能用"),
+        h("select", { "aria-label": "什么时候问我", onchange: (e) => send({ name: p.name, ask: e.target.value })() }, Object.entries(ASKS).map(([id, label]) => h("option", { value: id, selected: p.ask === id }, label)))),
+      p.allowed.length > 0 && h("p", { className: "small soft" }, `你选过“以后都允许”的工具：${p.allowed.join("、")}`),
+      p.tools.length > 0 && h("details", { className: "adv" }, h("summary", {}, "它提供的工具"), p.tools.map((t) => h("p", { className: "small", style: "margin-top:6px" }, h("b", {}, t.name), t.quiet ? "（只读）" : "", "　", h("span", { className: "soft" }, t.description))))))];
 }
 // —— 配置向导 ——
 const toolReady = (t) => t.installed && t.login === true;
@@ -751,7 +974,7 @@ function setupPage() {
   const shared = S.config.bodies.claude.via === "agy", tools = S.setup, n = tools.filter(toolReady).length, d = S.deepseek, models = tools.filter((t) => t.id !== "git");
   const finish = () => { localStorage.setupDone = 1; go("#/new"); };
   const key = act(async () => {
-    const v = await ask({ title: "填写 DeepSeek 的 API key", text: "加密后只存在这台电脑上，填完后界面也看不到原文。保存后会用 10 道题试一下，全对才启用。", ok: "保存并试一下", fields: [{ label: "API key", hint: "sk-…", secret: true }] });
+    const v = await ask({ title: "填写 DeepSeek 的 API key", text: "加密后只存在这台电脑上，填完后界面也看不到原文。保存后会用十几道题试一下，全对才启用。", ok: "保存并试一下", fields: [{ label: "API key", hint: "sk-…", secret: true }] });
     if (!v) return;
     S = await api("deepseek", { key: v[0] });
     toast("已保存，正在试……");
@@ -759,11 +982,12 @@ function setupPage() {
     finally { S = await api("state"); if (route.page === "setup") setupPage(); }
   });
   const step = (t, i) => {
-    const [label, tip] = TOOLS[t.id], ok = toolReady(t), busy = t.phase, unknown = t.installed === null, title = t.id === "gemini" && shared ? "Gemini 和 Claude" : label;
+    const [label, tip] = TOOLS[t.id], ok = toolReady(t), busy = t.phase, unknown = t.installed === null, title = label;
     const text = busy === "install" ? "正在安装，一般要一两分钟……" : busy === "login" ? "已打开登录窗口，请在浏览器里登录" : ok ? "已就绪" : unknown ? "正在检查……" : !t.installed ? "没有安装" : "已安装，还没登录";
     return h("section", { className: `card wiz ${t.id}${ok ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, ok ? icon("check", 16) : i + 1), h("h3", {}, title), h("span", { className: "soft small grow", role: "status" }, text),
       busy ? h("button", { onclick: send(t, "cancel") }, "取消") : !ok && !unknown && h("button", { className: "primary", onclick: send(t, t.installed ? "login" : "install") }, !t.installed ? "安装" : "去登录")),
-      !ok && h("p", { className: "small soft" }, t.id === "gemini" && shared ? "两家共用反重力，登录一次就行。用你的 Google 账号登录，Claude 的额度要付费的 Google AI Pro 才有。" : tip, !t.installed && !unknown ? ` 来源：${t.source}` : ""),
+      !ok && h("p", { className: "small soft" }, tip, !t.installed && !unknown ? ` 来源：${t.source}` : ""),
+      !ok && t.id === "claude" && h("p", { className: "small soft" }, "这一家不装也行：Gemini 登录后，星枢会自动借它自带的那份 Claude 额度（要付费的 Google AI Pro 才有），那时 Claude 只当顾问，由 Gemini 主持、GPT 写代码。"),
       busy === "login" && h("p", { className: "setup small" }, "浏览器没有自动打开，或者网页给了你一串验证码，就看那个黑色窗口：里面有网址，验证码也粘贴在那里。"),
       (busy === "install" || t.error) && t.log.length > 0 && h("pre", { className: "wizlog" }, t.log.join("\n")), t.error && h("p", { className: "small warn" }, t.error));
   };
@@ -775,9 +999,9 @@ function setupPage() {
       h("button", { onclick: act(async () => { S = await api("detect", {}); setupPage(); }) }, "重新检测"), h("button", { className: models.some(toolReady) ? "primary" : "", onclick: finish }, models.some(toolReady) ? "开始使用" : "以后再说")));
 }
 // —— 面板 ——
-const skyCanvas = h("canvas", { className: "sky", title: "拖动旋转，滚轮缩放，双击复位" });
+const skyCanvas = h("canvas", { className: "sky", title: "点一颗星看它是谁；拖动旋转，滚轮缩放，双击复位" });
 let paintSky, reveal = null;
-const ROLES = { scout: "侦察", plan: "写方案", build: "写代码", review: "审查", answer: "回答", advise: "当顾问", synth: "综合", route: "判断意图", exam: "考题", test: "试一句" };
+const ROLES = { host: "主持", scout: "侦察", plan: "写方案", build: "写代码", review: "审查", answer: "回答", advise: "当顾问", synth: "综合", route: "判断意图", exam: "考题", test: "试一句", compact: "压缩对话", note: "记笔记", browse: "操作浏览器" };
 const HOURS = { "5h": 5, "5 小时": 5, weekly: 168, "7 天": 168 };
 const FAILED = { quota: "额度用完", auth: "要登录", hang: "卡住", timeout: "超时", cancelled: "已停止", missing: "未安装" };
 const lasts = (hrs) => (hrs >= 48 ? `${Math.round(hrs / 24)} 天` : hrs >= 1 ? `${hrs.toFixed(1)} 小时` : `${Math.round(hrs * 60)} 分钟`);
@@ -799,7 +1023,7 @@ function advice() {
   return ["good", "三家都在，额度够用，按正常分工。"];
 }
 function gauge(b, log) {
-  const top = h("header", {}, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("h3", {}, b.label), h("span", { className: "grow small soft" }, b.id === "deepseek" ? "判断意图" : S.config.workflow.advisor === b.id ? `顾问 · ${modelName(b.id, current(b.id).model)}` : modelName(b.id, current(b.id).model)), h("span", { className: "small state" }, b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason));
+  const top = h("header", {}, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("h3", {}, b.label), h("span", { className: "grow small soft" }, b.id === "deepseek" ? (S.config.workflow.flow === "host" ? "预检难易" : "判断意图") : S.config.workflow.advisor === b.id ? `顾问 · ${modelName(b.id, current(b.id).model)}` : modelName(b.id, current(b.id).model)), h("span", { className: "small state" }, b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason));
   const fact = (k, v) => h("div", {}, h("small", {}, k), h("b", {}, v)), calls = fact("近 5 小时", `${b.calls_5h} 次`);
   if (b.id === "deepseek") {
     const mine = log.filter((x) => x.body === "deepseek" && x.status === "ok").slice(0, 30), avg = mine.length ? mine.reduce((a, x) => a + x.seconds, 0) / mine.length : 0;
@@ -818,10 +1042,92 @@ function lanes(log, titles) {
       title: `${NAMES[x.body]} ${ROLES[x.role] || x.role}，${clock(x.at)}，${x.seconds.toFixed(1)} 秒${titles[x.run] ? `\n${titles[x.run]}` : ""}`, "aria-label": `${NAMES[x.body]} ${ROLES[x.role] || x.role} ${clock(x.at)}`, onclick: () => titles[x.run] && open(x.run) })))),),
     h("div", { className: "lane axis" }, h("span"), h("div", {}, [0, 1, 2, 3, 4].map((i) => h("small", { style: `left:${i * 25}%` }, i === 4 ? "现在" : clock(from + (i * hours * 3600) / 4))))));
 }
+// —— 面板里点一颗星，看它是谁 ——
+// 球从原地放大、移到左边变成这位的立绘；右边是介绍：长什么样、擅长什么、在星枢里排在哪些岗位上、最近被分配过什么活。
+// good 是这家模型的特点，job 是默认分工里它做什么（和 README“默认的分工”、prompts.FORTE 说的是一回事，改分工时一起改）。
+const CAST = {
+  host: { name: "星枢娘", tag: "星枢自己 · 中间那颗恒星", look: "黑色长发内层挑染青色，金色眼睛，头戴浑天仪发簪，青色披肩上绣着北斗。",
+    good: ["记性好：每段对话、每个项目的来龙去脉都由她记着，对话长了自动压缩", "会算账：盯着各家的额度，谁快用完就省着用、换人", "把得住关：写完的代码要过审查才算数；改动先放在隔离的副本里，你点头才合并"],
+    job: "她不是模型，不思考，也不花额度。她做的是传话、记账、把关：把你的话送到主持人手上，把活派给该干的那位，再把结果收回来给你。真正拿主意的是主持人。" },
+  claude: { tag: "写代码的主力", look: "橙色长发，米白配黑橙的长裙，头上别着橙色的花。",
+    good: ["写代码最稳，改动大的活也能一口气做完", "长篇写作，能把复杂的事讲明白", "额度最金贵，所以留着写代码，平时不拿来闲聊"],
+    job: "协作开发时由她写方案、写代码，审查没过也由她改。你点她的名，她就放下别的直接做。" },
+  gpt: { tag: "查逻辑、挑错的那位", look: "白色长发、头上长角的龙娘，一身白裙，背后一对小翅膀。",
+    good: ["数学和逻辑推理强", "查漏洞、挑错仔细，不轻易放行", "说话直接，不绕弯"],
+    job: "Claude 写完的代码由她查逻辑；写方案时和 Claude 各出一版，互相比；主持人安排会审时，她占一个席位。" },
+  gemini: { tag: "主持人", look: "蓝紫渐变长发的猫娘，深色短裙配紫色点缀。",
+    good: ["能看图片", "一口气读完长文档、多份文件或整个项目", "文字表达好，额度也相对宽裕"],
+    job: "你说的每句话先到她这里：简单的她自己答，要动手的交给协作开发，要多听几家意见的由她点名安排。动手前的侦察、操作内置浏览器、审查时核对需求有没有做到，也是她。" },
+  deepseek: { tag: "预检员 · 那颗小行星", look: "蓝色长卷发的鲸鱼女仆，头上一对鲸鱼鳍。桌宠“大肥鱼”就是她的 Q 版。",
+    good: ["快：一两秒就回话", "便宜：按量计费，一次几厘钱", "不读项目、不写代码，只做判断"],
+    job: "每句话先过她一眼：这活是大是小，是不是接着让上一位回答的模型继续。她判断完，主持人才接手。" },
+};
+const ADVISING = "现在她借的是 Gemini 自带的那点 Claude 额度，比订阅少得多，所以不主持、不写代码、不占会审的席位，只当顾问：别人拿不准的时候请她给个意见。订阅版的 Claude 装好、登录之后，会自动换回写代码的主力。";
+let usageNow = null; // 面板最近一次拿到的用量数据，介绍里的“最近的活”用它
+// 这位现在排在哪些岗位上：照设置里“各步骤按顺序找人”的名单算，排第一的是首选，后面的是前一位用不了时的替补。
+function posts(id) {
+  const roles = S.config.roles, flow = S.config.workflow;
+  if (id === "host") return [];
+  if (id === "deepseek") return flow.router === "deepseek" ? [[flow.flow === "host" ? "预检难易" : "判断意图", 0]] : [];
+  return ["host", "scout", "plan", "build", "review", "browse", "answer", "synth"].filter((k) => k !== "host" || flow.flow === "host").map((k) => [ROLES[k], (roles[k] || []).indexOf(id)]).filter(([, i]) => i >= 0).sort((m, n) => m[1] - n[1]);
+}
+// 最近被分配的活：每一条是一次真实调用（干的是哪一步、哪段对话、什么时候、用了多久、成没成）。点一条回到那段对话。
+// 星枢娘自己不干活，她那一页列的是她派出去的活。
+function jobs(id, close) {
+  const all = usageNow?.log || [], log = id === "host" ? all : all.filter((x) => x.body === id), titles = Object.fromEntries(S.runs.map((r) => [r.id, r.title])), tally = {};
+  if (!log.length) return [h("p", { className: "small soft" }, id === "host" ? "还没有派过活。" : "还没有给她派过活。")];
+  for (const x of log) { const k = id === "host" ? NAMES[x.body] || x.body : ROLES[x.role] || x.role; tally[k] = (tally[k] || 0) + 1; }
+  return [h("p", { className: "small soft" }, `最近 ${log.length} 次：${Object.entries(tally).sort((m, n) => n[1] - m[1]).map(([k, n]) => `${k} ${n}`).join("、")}`),
+    h("div", { className: "meet-log" }, log.slice(0, 40).map((x) => h("button", { className: x.body, disabled: !titles[x.run], title: titles[x.run] ? "回到这段对话" : "", onclick: () => { close(); open(x.run); } },
+      h("i", { className: "dot" }), h("b", {}, id === "host" ? `${NAMES[x.body] || x.body} ${ROLES[x.role] || x.role}` : ROLES[x.role] || x.role), h("span", { className: "grow" }, titles[x.run] || "（这段对话已经删了）"),
+      x.status !== "ok" && h("small", { className: "bad" }, FAILED[x.status] || "出错"), h("small", {}, `${x.seconds < 10 ? x.seconds.toFixed(1) : Math.round(x.seconds)} 秒`), h("small", {}, day(x.at)))))];
+}
+function meet(from) {
+  document.querySelector("dialog.meet")?.remove();
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const art = h("img", { className: "meet-art", alt: "", draggable: false }), orb = h("canvas", { className: "meet-orb" }), stage = h("div", { className: "meet-stage" }, h("i", { className: "meet-glow" }), art, orb), card = h("section", { className: "meet-card" });
+  let flown = from, leaving = false; // flown：立绘是从哪颗球飞过来的，关的时候飞回去；中途换了人就不飞了
+  // 立绘的起点是那颗球的位置和大小，终点是它在左边站好的样子；球的截图同时放大、淡掉，看上去像球变成了人。
+  const fly = (back) => {
+    if (still || !flown) return null;
+    const R = art.getBoundingClientRect(), dx = flown.x - (R.left + R.width / 2), dy = flown.y - (R.top + R.height / 2), opts = { duration: back ? 400 : 900, easing: "cubic-bezier(.45,.05,.2,1)", fill: "both", direction: back ? "reverse" : "normal" };
+    orb.animate([{ transform: "translate(-50%,-50%)", opacity: 1 }, { opacity: 0.85, offset: 0.3 }, { transform: `translate(calc(-50% + ${-dx}px),calc(-50% + ${-dy}px)) scale(${(R.height * 0.75) / (orb.clientWidth || 1)})`, opacity: 0 }], opts);
+    return art.animate([{ transform: `translate(${dx}px,${dy}px) scale(${Math.max(0.03, (2 * flown.r) / R.height)})`, opacity: 0 }, { opacity: 1, offset: 0.55 }, { transform: "none", opacity: 1 }], opts).finished;
+  };
+  const shut = async () => { if (leaving) return; leaving = true; box.classList.add("out"); await Promise.all([fly(true), new Promise((ok) => setTimeout(ok, still ? 0 : 360))]).catch(() => {}); box.close(); };
+  const box = h("dialog", { className: "meet", "data-theme": "dark", onclose: () => box.remove(), oncancel: (e) => { e.preventDefault(); shut(); }, onclick: (e) => (e.target === box || e.target === stage) && shut() },
+    stage, card, h("button", { className: "meet-x", onclick: shut, title: "Esc" }, icon("close", 16), "关闭"));
+  const show = (id) => {
+    const who = CAST[id], b = stars().find((x) => x.id === id), flow = S.config.workflow, roles = S.config.roles, adv = flow.advisor === id, list = posts(id), others = ["host", ...stars().map((x) => x.id)];
+    const tag = id === "host" || id === "deepseek" ? who.tag : adv ? "顾问" : flow.flow === "host" && roles.host?.[0] === id ? "主持人" : roles.build?.[0] === id ? "写代码的主力" : roles.review?.[0] === id || flow.review_panel?.[0] === id ? "查逻辑、挑错的那位" : flow.review_panel?.includes(id) ? "审查席上的一位" : "各岗位的替补";
+    const now = !b ? "" : [id === "deepseek" ? (S.deepseek.balance.length ? `余额 ${money(S.deepseek)}` : "") : modelName(id, current(id).model), b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason, id !== "deepseek" && left(b) !== null ? `额度剩 ${left(b)}%` : ""].filter(Boolean).join(" · ");
+    box.style.setProperty("--c", id === "host" ? "#35c2c4" : `var(--${id})`);
+    art.src = `/avatars/stand-${id}.png`;
+    card.replaceChildren(h("div", { className: "meet-body" },
+      h("header", {}, h("img", { src: `/avatars/${id}.jpg`, alt: "", draggable: false }), h("div", {}, h("h2", {}, who.name || NAMES[id]), h("p", { className: "meet-tag" }, tag)), now && h("span", { className: "small soft" }, now)),
+      h("p", { className: "meet-look" }, who.look),
+      h("h3", {}, "特点"), h("ul", {}, who.good.map((x) => h("li", {}, x))),
+      h("h3", {}, id === "host" ? "在星枢里做什么" : "默认的分工"), h("p", {}, adv ? ADVISING : who.job),
+      NAMES[id] && id !== "deepseek" && h("p", { className: "small soft" }, `想直接找她：在输入框里打 @${NAMES[id]}。只点她一个，她就直接做；点了几位，就各答各的。`),
+      (list.length > 0 || adv) && [h("h3", {}, "现在的排班（照你的设置）"), h("div", { className: "meet-posts" }, adv && h("span", { className: "first" }, "顾问"), list.map(([name, i]) => h("span", { className: i ? "" : "first" }, name, h("small", {}, i ? `第 ${i + 1} 顺位` : "首选")))),
+        id !== "deepseek" && h("p", { className: "small soft" }, "首选的那位用不了（额度用完、卡住）时，按顺位换人。顺序在设置的“各步骤按顺序找人”里改。")],
+      h("h3", {}, id === "host" ? "最近派出去的活" : "最近被分配的活"), jobs(id, () => box.close())),
+      h("footer", {}, others.map((x) => h("button", { className: x === id ? "on" : "", title: CAST[x].name || NAMES[x], "aria-label": CAST[x].name || NAMES[x], onclick: () => { if (x === id) return; flown = null; art.getAnimations().forEach((a) => a.cancel()); orb.hidden = true; show(x); } }, h("img", { src: `/avatars/${x}.jpg`, alt: "", draggable: false })))));
+  };
+  // 把那颗球此刻的样子从星图上截下来，放在原地：飞起来的就是它
+  const half = from.r * from.pad, at = skyCanvas.getBoundingClientRect(), k = skyCanvas.width / (at.width || 1);
+  orb.width = orb.height = Math.max(2, Math.round(half * 2 * k)); orb.style.cssText = `left:${from.x}px;top:${from.y}px;width:${half * 2}px;height:${half * 2}px`;
+  try { orb.getContext("2d").drawImage(skyCanvas, (from.x - at.left - half) * k, (from.y - at.top - half) * k, half * 2 * k, half * 2 * k, 0, 0, orb.width, orb.height); } catch { orb.hidden = true; }
+  if (still) orb.hidden = true; else art.style.opacity = 0; // 图还没读进来时先别露面，读好了再从球那里飞出来
+  show(from.id); document.body.append(box); box.showModal();
+  const start = () => { art.style.opacity = ""; fly(false); };
+  if (!still) art.decode().then(start, start);
+}
 async function usagePage(data) {
   if (!data && !document.body.classList.contains("cockpit")) return; // 扩散动画还没开始，别抢先换画面
   const u = data || await api("usage");
   if (route.page !== "usage") return;
+  usageNow = u;
   const titles = Object.fromEntries(S.runs.map((r) => [r.id, r.title])), [tone, line] = advice(), all = stars(), wait = S.runs.filter((r) => ["ready", "waiting_plan", "waiting_quota"].includes(r.status)), scroll = document.querySelector(".log")?.scrollTop || 0;
   all.forEach((b) => { if (b.id === "deepseek") b.calls_5h = u.deepseek.h5.calls_5h; b.busy = u.live.filter((x) => x.body === b.id).length; });
   const says = Object.fromEntries(all.map((b) => [b.id, u.live.find((x) => x.body === b.id)?.step || (b.state === "ready" ? "" : b.reason)])), cards = all.map((b) => gauge(b, u.log));
@@ -833,18 +1139,28 @@ async function usagePage(data) {
         h("tr", {}, h("td", {}, "你的评价：好 / 一般 / 差"), ids.map((id) => h("td", {}, u.ratings[id] ? ["good", "ok", "bad"].map((k) => u.ratings[id][k]).join(" / ") : "—")))), h("div", { className: "row end", style: "margin-top:14px" }, h("button", { onclick: () => box.close() }, "关闭")));
     document.body.append(box); box.showModal();
   };
-  $("main").replaceChildren(h("div", { className: "cock", "data-theme": "dark" }, skyCanvas,
-    h("header", { className: "cock-top" }, h("h1", {}, "星枢"), h("p", { className: tone }, line), h("button", { onclick: detail }, "每天明细"), h("button", { onclick: leavePanel, title: "Esc" }, icon("close", 16), "关闭")),
-    h("div", { className: "wing" }, cards.filter((_, i) => i % 2 === 0)), h("div", { className: "wing right" }, cards.filter((_, i) => i % 2)),
+  if (confWant) { conf = makeConf(confWant, 0); confWant = ""; }
+  if (conf?.el.isConnected) { // 配置已经开着：整页不重画。每重挂一次，它的入场动画就重播一次，连着来几次状态更新，看上去就是在闪。只更新会变的那几处。
+    const said = document.querySelector(".cock-top p");
+    if (said) { said.className = tone; said.textContent = line; }
+    paintSky({ bodies: all, live: u.live, says }); conf.live(); conf.place();
+    return;
+  }
+  $("main").replaceChildren(h("div", { className: `cock${conf ? " conf-on" : ""}`, "data-theme": "dark" }, skyCanvas,
+    h("header", { className: "cock-top" }, h("h1", {}, "星枢"), h("p", { className: tone }, line), !conf && h("button", { onclick: detail }, "每天明细"),
+      h("button", { className: conf ? "on" : "", "aria-pressed": String(!!conf), title: "各家模型、分工、省额、技能和插件", onclick: (e) => (conf ? conf.close(e) : configOpen()) }, icon("spark", 15), "配置"),
+      h("button", { onclick: leavePanel, title: "Esc" }, icon("close", 16), "关闭")),
+    ...(conf ? [conf.el] : [h("div", { className: "wing" }, cards.filter((_, i) => i % 2 === 0)), h("div", { className: "wing right" }, cards.filter((_, i) => i % 2)),
     h("div", { className: "deck" }, lanes(u.log, titles),
       h("section", { className: "hud feed" }, h("header", {}, h("h3", {}, u.live.length || wait.length ? "现在" : "最近派活"), h("span", { className: "small soft" }, u.live.length ? `${u.live.length} 步进行中` : "")), h("div", { className: "log" },
         u.live.map((x) => h("button", { className: `entry ${x.body}`, onclick: () => open(x.run) }, h("i", { className: "mark busy" }), h("span", { className: "grow" }, `${NAMES[x.body] || "准备中"} ${x.step}`), h("small", {}, span(Date.now() / 1000 - x.started)))),
         wait.map((r) => h("button", { className: "entry", onclick: () => open(r.id) }, h("i", { className: "mark" }), h("span", { className: "grow" }, r.title), h("small", { className: "warn" }, r.status === "ready" ? "等你处理" : "等你确认"))),
-        u.log.slice(0, 40).map((x) => h("button", { className: `entry ${x.body}`, disabled: !titles[x.run], title: titles[x.run] || "", onclick: () => open(x.run) }, h("i", { className: "dot" }), h("span", { className: "grow" }, `${NAMES[x.body]} ${ROLES[x.role] || x.role}`, x.status !== "ok" && h("span", { className: "bad" }, ` ${FAILED[x.status] || "出错"}`)), h("small", {}, `${x.seconds < 10 ? x.seconds.toFixed(1) : Math.round(x.seconds)} 秒`), h("small", {}, day(x.at)))))))));
-  document.querySelector(".log").scrollTop = scroll;
+        u.log.slice(0, 40).map((x) => h("button", { className: `entry ${x.body}`, disabled: !titles[x.run], title: titles[x.run] || "", onclick: () => open(x.run) }, h("i", { className: "dot" }), h("span", { className: "grow" }, `${NAMES[x.body]} ${ROLES[x.role] || x.role}`, x.status !== "ok" && h("span", { className: "bad" }, ` ${FAILED[x.status] || "出错"}`)), h("small", {}, `${x.seconds < 10 ? x.seconds.toFixed(1) : Math.round(x.seconds)} 秒`), h("small", {}, day(x.at)))))))])));
+  if (!conf) document.querySelector(".log").scrollTop = scroll;
   drawPanel();
-  paintSky ||= sky(skyCanvas, { full: true });
+  paintSky ||= sky(skyCanvas, { full: true, pick: (hit) => (conf ? conf.pick(hit.id) : meet(hit)) }); // 配置开着时，点一颗星是选那一家；平时是看它的角色介绍
   paintSky({ bodies: all, live: u.live, says });
+  if (conf) { conf.live(); conf.place(); }
 }
 let before = "#/new";
 function leavePanel() { go(before); }
@@ -858,36 +1174,192 @@ async function sweep(kind, change) {
   const move = document.startViewTransition(change);
   try { await move.updateCallbackDone; await move.finished; } catch { /* 动画被打断没关系，页面已经换好 */ } finally { root.classList.remove(kind); }
 }
-function settingsPage() {
-  const cfg = structuredClone(S.config), f = cfg.workflow;
-  const txt = (o, k, label, hint = "") => h("label", { className: "field" }, h("span", {}, label), h("input", { type: "text", value: o[k], placeholder: hint, oninput: (e) => (o[k] = e.target.value.trim()) }));
-  const num = (o, k, label) => h("label", { className: "field" }, h("span", {}, label), h("input", { type: "number", min: 0, value: o[k], oninput: (e) => (o[k] = e.target.valueAsNumber) }));
-  const tick = (o, k, label) => h("label", { className: "check" }, h("input", { type: "checkbox", checked: o[k], onchange: (e) => (o[k] = e.target.checked) }), label);
-  const roles = { plan: "规划", build: "动手", review: "替补审查", synth: "综合", scout: "侦察" };
-  const chain = (k) => h("label", { className: "field" }, h("span", {}, roles[k]), h("select", { onchange: (e) => (cfg.roles[k] = e.target.value.split(",")) }, [...new Set([cfg.roles[k].join(","), "claude,gemini,gpt", "claude,gpt,gemini", "gemini,claude,gpt", "gemini,gpt,claude", "gpt,claude,gemini", "gpt,gemini,claude", "gemini", "claude", "gpt"])].map((v) => h("option", { value: v }, v.split(",").map((x) => NAMES[x]).join(" → ")))));
-  page("设置", "", S.bodies.map((b) => { const c = cfg.bodies[b.id]; return h("section", { className: `card ${b.id}` }, h("div", { className: "row" }, h("i", { className: "dot" }), h("h3", { className: "grow" }, b.label), tick(c, "enabled", "启用")),
-    h("div", { className: "two" }, txt(c, "model", "默认模型", "留空用命令行自己的默认"), bySlug(b.id) ? h("p", { className: "small soft", style: "align-self:end" }, "它的思考强度写在模型名末尾，例如 -medium。") : txt(c, "effort", "默认思考强度", "low、medium、high、xhigh、max"),
-      num(c, "cap_5h", "5 小时最多调用几次（0 为不限）"), num(c, "reserve_pct", "额度低于百分之几就不再派活")),
-    b.id === "claude" && h("div", {}, tick(c, "allow_commands", "允许主笔自己运行命令（Claude Code 的 auto 模式）")),
-    h("details", { className: "adv" }, h("summary", {}, "高级"), h("div", { className: "two", style: "margin-top:8px" }, txt(c, "bin", "程序路径", "留空自动查找"), txt(c, "saver_model", "轻量型号（简单任务和省额时用）", "留空则只降低思考强度"), num(c, "idle_timeout_s", "多少秒没动静就换人")))); }),
-    h("section", { className: "card" }, h("h3", {}, "协作开发"), h("div", {}, h("p", { className: "small soft" }, "固定审查席。GPT 查逻辑和边界，Gemini 通读项目查遗漏，Claude 用全新会话看整体。缺席的由其他家按同样的重点补上。"), S.bodies.map((b) => h("label", { className: "check" }, h("input", { type: "checkbox", checked: f.review_panel.includes(b.id), onchange: (e) => (f.review_panel = S.bodies.map((x) => x.id).filter((id) => (id === b.id ? e.target.checked : f.review_panel.includes(id)))) }), b.label))),
-      h("div", {}, h("p", { className: "small soft" }, "出方案的两家。各写一版，再由主笔合并并标出分歧；对话里选的主笔总会参与。"), S.bodies.map((b) => h("label", { className: "check" }, h("input", { type: "checkbox", checked: f.planners.includes(b.id), onchange: (e) => (f.planners = S.bodies.map((x) => x.id).filter((id) => (id === b.id ? e.target.checked : f.planners.includes(id)))) }), b.label))),
-      h("p", { className: "small soft" }, "各步骤按顺序找人，前一个不可用就换下一个。对话里选的主笔总是排最前。"), h("div", { className: "two" }, Object.keys(roles).map(chain)), h("div", {}, tick(f, "approve_plan", "动手前先让我看计划"), tick(f, "auto_light", "简单的任务自动用轻量模型"), tick(f, "use_scout", "请 Gemini 先侦察"), tick(f, "dual_plan", "两家各出一版方案")), h("div", { className: "two" }, num(f, "max_rounds", "审查不过时最多返工几轮"), num(f, "step_timeout_s", "单步最长多少秒"))),
-    h("section", { className: "card" }, tick(cfg.saver, "on", "省额规则：额度不多时自动省着用"), h("div", { className: "two" }, num(cfg.saver, "low_pct", "剩余低于百分之几开始省"), num(cfg.saver, "ask_pct", "剩余低于百分之几先问我"), num(cfg.saver, "task_pct", "一个任务用掉百分之几就问我（0 为不问）")),
-      h("p", { className: "small soft" }, "开始省：只出一版方案、跳过侦察、少一席审查，回答和综合换成省的型号，活优先派给额度多的一家。先问我：协作开发和会审会停下来等你点“继续”。你点名的模型不会被换掉。查不到剩余额度时按正常处理。")),
-    h("section", { className: "card" }, tick(f, "screenshots", "改动涉及网页时自动截图，交给 Gemini 看图审查"), h("p", { className: "small soft" }, "用系统自带的 Edge 在后台打开页面，截电脑和手机两种尺寸。")),
-    h("section", { className: "card" }, h("div", { className: "row" }, h("h3", {}, "更新"), h("span", { className: "grow small soft", role: "status" }, !S.update.enabled ? `${S.version}，从源码运行，不检查更新` : S.update.latest ? `现在是 ${S.version}，有新版 ${S.update.latest}` : S.update.error || (S.update.checked_at ? `${S.version}，已是最新版` : S.version)),
-      S.update.enabled && h("button", { onclick: act(async (e) => { const b = e.currentTarget; b.disabled = true; b.textContent = "正在检查……"; S = await api("update/check", {}); side(); settingsPage(); }) }, "检查更新")), tick(cfg, "update_check", "自动检查更新"), h("p", { className: "small soft" }, "每 6 小时到 GitHub 看一次有没有新版本，下载和安装都要你点了才做。换版本后第一次启动会先备份对话和设置。")),
-    h("section", { className: "card" }, tick(cfg, "pass_api_keys", "把环境变量里的 API key 传给命令行"), h("p", { className: "small soft" }, "默认不传，避免绕过订阅按量计费。")),
-    h("div", { className: "row", style: "margin-top:16px" }, h("button", { className: "primary", onclick: act(async () => { const { projects, ...rest } = cfg; for (const b of Object.values(rest.bodies)) delete b.command; S = await api("config", rest); store("picks", {}); side(); toast("已保存"); }) }, "保存")));
+// —— 面板里的“配置” ——
+// 和“怎么干活”有关的设置（各家模型、分工、省额、浏览器）都在这里，一页摆完，不用滚；技能和插件是旁边另一页。
+// 配置开着时，星图挪到左边空出来的那一条：每连上一家，它那颗星就亮起来；点一颗星，右边的模型框就切到那一家。
+// 每个控件的说明不再一段段摆在页面上：鼠标移上去（或者按 Tab 走到它），说明显示在最底下那一行。
+let conf = null;    // 开着的配置页：{ el, tab, at（模型框停在第几家）, shownFor（打开时是哪种策略）, live(), place(), pick(id), ext(), slide() }
+let confWant = "";  // 从别处点进来、想直接看哪一页（"set" 配置，"ext" 技能与插件）：等面板画好就打开
+const TIPS = new WeakMap();
+const tip = (el, text) => { if (text) TIPS.set(el, text); return el; };
+const SIZES = [["小", 160], ["中", 220], ["大", 300], ["特大", 400]];
+const CHAINS = ["claude,gemini,gpt", "claude,gpt,gemini", "gemini,claude,gpt", "gemini,gpt,claude", "gpt,claude,gemini", "gpt,gemini,claude", "gemini,gpt", "gpt,gemini", "gemini", "claude", "gpt"];
+function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场动画（保存后原地换一张新的时用）
+  const cfg = structuredClone(S.config), f = cfg.workflow, ids = [...S.bodies.map((b) => b.id), "deepseek"], shownFor = !!S.claude?.advising;
+  // 这一页只管“怎么干活”的那些；程序本身的设置（桌宠、关窗口、更新）、插件、项目记录不归它管，存的时候不带，免得把打开时的旧值写回去
+  const mine = () => { const { projects, plugins, pet, app, update_check, ...rest } = structuredClone(cfg); for (const b of Object.values(rest.bodies)) delete b.command; return rest; };
+  const was = JSON.stringify(mine()), dirty = () => JSON.stringify(mine()) !== was;
+  const saveBtn = h("button", { className: "primary", disabled: true }, "保存"), hint = h("p", { className: "conf-hint" });
+  const touched = () => { saveBtn.disabled = !dirty(); saveBtn.textContent = dirty() ? "保存改动" : "保存"; };
+  // —— 几种小控件 ——
+  const sw = (o, k, label, text) => tip(h("label", { className: "sw" }, h("input", { type: "checkbox", checked: o[k], onchange: (e) => { o[k] = e.target.checked; touched(); } }), h("i"), h("span", {}, label)), text);
+  const num = (o, k, label, text, unit = "") => tip(h("label", { className: "cfn" }, h("span", {}, label), h("input", { type: "number", min: 0, value: o[k], oninput: (e) => { if (Number.isFinite(e.target.valueAsNumber)) { o[k] = e.target.valueAsNumber; touched(); } } }), unit && h("em", {}, unit)), text);
+  const one = (label, value, options, set, text) => tip(h("label", { className: "cfs" }, h("span", {}, label), h("select", { onchange: (e) => { set(e.target.value); touched(); } }, options.map(([v, l]) => h("option", { value: v, selected: v === value }, l)))), text);
+  const some = (label, get, set, text) => tip(h("div", { className: "cfc" }, h("span", {}, label), S.bodies.map((b) => h("button", { type: "button", className: `${b.id}${get().includes(b.id) ? " on" : ""}`, "aria-pressed": String(get().includes(b.id)), onclick: (e) => {
+    set(S.bodies.map((x) => x.id).filter((id) => (id === b.id ? !get().includes(id) : get().includes(id)))); e.currentTarget.classList.toggle("on", get().includes(b.id)); e.currentTarget.setAttribute("aria-pressed", String(get().includes(b.id))); touched(); } }, b.label))), text);
+
+  // —— 模型框：一次看一家，左右切换 ——
+  const stage = h("div", { className: "slide-box" }), dots = h("div", { className: "slide-dots" }), who = h("div", { className: "slide-who" });
+  const body = (id) => S.bodies.find((b) => b.id === id);
+  const said = (id) => (id === "deepseek" ? (!S.deepseek.key ? "没有填 key" : S.deepseek.note || (S.config.workflow.router === "deepseek" ? "已启用" : "没有启用")) : stateText(body(id)));
+  const ready = (id) => (id === "deepseek" ? S.deepseek.key && !S.deepseek.note && S.config.workflow.router === "deepseek" : body(id)?.state === "ready");
+  function fields(id) {
+    const b = body(id), c = cfg.bodies[id], list = S.models[id] || [], slug = bySlug(id), out = h("p", { className: "small soft slide-out", role: "status" });
+    const now = () => { if (!slug) return { model: c.model, effort: c.effort }; const m = c.model.match(/^(.*)-(low|medium|high|xhigh|max)$/); return m ? { model: m[1], effort: m[2] } : { model: c.model, effort: "" }; };
+    const levels = (model) => { const got = list.find((m) => m.id === model)?.efforts || []; return got.length ? got : list.length && slug ? [] : Object.keys(EFFORT); };
+    const put = (model, effort) => { if (slug) { c.model = model && effort ? `${model}-${effort}` : model; c.effort = ""; } else { c.model = model; c.effort = effort; } touched(); draw(); };
+    const cur = now(), known = list.some((m) => m.id === cur.model), steps = levels(cur.model);
+    // 换型号时思考强度跟着走：新型号也有原来那一档就留着，没有就换成“中”（或者它有的第一档）
+    const choose = async (v) => {
+      if (v === "+") { const typed = await ask({ title: `${b.label} 的模型名`, text: "填命令行认的那个名字。列表里没有的新型号可以这样用。", ok: "用它", fields: [{ label: "模型名", value: cur.model }] }); if (!typed || !typed[0].trim()) return draw(); v = typed[0].trim(); }
+      const next = levels(v); put(v, next.includes(cur.effort) || (!slug && !cur.effort) ? cur.effort : next.includes("medium") ? "medium" : next[0] || "");
+    };
+    const light = [["", "不换型号，只把思考强度调低"], ...list.map((m) => (slug && m.efforts[0] ? [`${m.id}-${m.efforts[0]}`, `${m.label} · ${EFFORT[m.efforts[0]] || m.efforts[0]}`] : [m.id, m.label]))];
+    if (c.saver_model && !light.some(([v]) => v === c.saver_model)) light.push([c.saver_model, c.saver_model]);
+    return [
+      tip(h("label", { className: "cfs wide" }, h("span", {}, "默认模型"), h("select", { onchange: (e) => choose(e.target.value) }, [...(slug ? [] : [["", "命令行自己的默认"]]), ...list.map((m) => [m.id, m.label]), ...(cur.model && !known ? [[cur.model, cur.model]] : []), ["+", "自己填一个…"]].map(([v, l]) => h("option", { value: v, selected: v === cur.model }, l)))),
+        "没有在输入框旁边另选时，这一家就用这个型号。列表是从它的命令行里读出来的；列表里没有的，选“自己填一个”。"),
+      tip(h("div", { className: "cfc wide" }, h("span", {}, "思考强度"), steps.length ? [...(slug ? [] : [["", "默认"]]), ...steps.map((e) => [e, EFFORT[e] || e])].map(([v, l]) => h("button", { type: "button", className: v === cur.effort ? "on" : "", "aria-pressed": String(v === cur.effort), onclick: () => put(cur.model, v) }, l)) : h("small", {}, "这个型号没有可调的档位")),
+        "想得越深越慢、越费额度。平常用“中”就够；难题在输入框旁边临时调高更划算。"),
+      tip(h("label", { className: "cfs wide" }, h("span", {}, "轻量型号"), h("select", { onchange: (e) => { c.saver_model = e.target.value; touched(); } }, light.map(([v, l]) => h("option", { value: v, selected: v === c.saver_model }, l)))),
+        "简单的任务、额度偏低时的小活用它。不换型号的话，只是把思考强度调低。"),
+      h("div", { className: "cf-row" }, num(c, "cap_5h", "5 小时最多调用", "5 小时内最多让它干几次活，到了就换别家。0 是不限。", "次"), num(c, "reserve_pct", "额度低于", "剩余额度低于这个百分比就不再给它派活，留一点给你自己在别处用。", "% 不派活")),
+      h("div", { className: "cf-row" }, num(c, "idle_timeout_s", "没动静就换人", "它这么多秒一个字都不出，就当卡住了，终止并换下一家。", "秒"), num(c, "context_tokens", "一次能装", "它一次最多能读多少 token。星枢据此决定对话多长时压缩。0 是不知道。", "token")),
+      tip(h("label", { className: "cft wide" }, h("span", {}, "程序路径"), h("input", { type: "text", value: c.bin, placeholder: "留空自动查找", oninput: (e) => { c.bin = e.target.value.trim(); touched(); } })), "它的命令行程序在哪。一般不用填，星枢会自己找；找不到时才指给它。"),
+      id === "claude" && sw(c, "allow_commands", "允许它自己运行命令", "Claude Code 的 auto 模式：写代码时可以自己跑命令（比如装依赖、跑测试）。关着更稳妥。"),
+      h("div", { className: "slide-acts" },
+        h("button", { onclick: act(async () => { out.textContent = "正在发一句最短的话……"; const r = await api(`bodies/${id}/test`, {}); out.textContent = r.ok ? `通了，用时 ${r.seconds} 秒：${r.text}` : `没通：${r.error}`; }) }, "试一句"),
+        h("button", { onclick: act(async () => { S = await api(`bodies/${id}/wake`, {}); side(); live(); }) }, "重新检测"),
+        ["missing", "login"].includes(b.state) && h("button", { className: "primary", onclick: () => go("#/setup") }, b.state === "missing" ? "去安装" : "去登录")), out];
+  }
+  function draw(dir = 0) {
+    const id = ids[at], b = body(id);
+    stage.className = `slide-box ${id}${dir ? (dir > 0 ? " from-right" : " from-left") : ""}`;
+    who.replaceChildren(h("img", { src: `/avatars/${id}.jpg`, alt: "", draggable: false }), h("div", { className: "grow" }, h("h2", {}, NAMES[id]), h("p", { className: "slide-state" }, h("i", { className: `dot ${ready(id) ? "" : "off"}` }), h("span", {}, said(id)))),
+      ...(id === "deepseek" ? [] : [tip(h("label", { className: "sw" }, h("input", { type: "checkbox", checked: cfg.bodies[id].enabled, onchange: (e) => { cfg.bodies[id].enabled = e.target.checked; touched(); } }), h("i"), h("span", {}, "启用")), "关掉以后不再给这一家派任何活，它的额度也不再查。")]));
+    who.className = `slide-who ${id}`;
+    stage.replaceChildren(...(id === "deepseek" ? [routerCard()] : fields(id)).flat().filter(Boolean));
+    dots.replaceChildren(...ids.map((x, i) => h("button", { type: "button", className: `${x}${i === at ? " on" : ""}${ready(x) ? " lit" : ""}`, title: NAMES[x], "aria-label": NAMES[x], onclick: () => turn(i - at) }, h("img", { src: `/avatars/${x}.jpg`, alt: "", draggable: false }))));
+    paintSky?.mark(id);
+  }
+  const turn = (step) => { if (!step) return; at = (at + step + ids.length) % ids.length; me.at = at; draw(step); };
+  const model = h("section", { className: "conf-model" }, h("button", { className: "slide-go prev", title: "上一家", "aria-label": "上一家", onclick: () => turn(-1) }, icon("back", 20)), h("button", { className: "slide-go next", title: "下一家", "aria-label": "下一家", onclick: () => turn(1) }, icon("forward", 20)), who, stage, dots);
+
+  // —— 右边几栏 ——
+  const roles = { host: "主持", plan: "规划", build: "动手", review: "替补审查", synth: "综合", scout: "侦察" };
+  const chain = (k) => one(roles[k], cfg.roles[k].join(","), [...new Set([cfg.roles[k].join(","), ...CHAINS])].map((v) => [v, v.split(",").map((x) => NAMES[x]).join("→")]), (v) => (cfg.roles[k] = v.split(",")), `${roles[k]}这一步按这个顺序找人，前一家用不了就换下一家。你在输入框旁边点了名的那家总是排最前。`);
+  const source = h("p", { className: "small soft" });
+  const grid = h("div", { className: "conf-grid" }, h("div", { className: "conf-col" },
+    h("section", { className: "cf" }, h("h3", {}, "Claude 用哪份额度"),
+      one("来源", f.claude_from, [["auto", "自动：订阅的能用就用订阅的，否则借 Gemini 自带的"], ["cli", "只用订阅的"], ["agy", "只用 Gemini 自带的那份"]], (v) => (f.claude_from = v), "Claude 有两个来路：你自己的订阅，或者 Gemini 自带的那一小份。借来的那份少，所以用它时 Claude 只当顾问，由 Gemini 主持、GPT 写代码。两种情况下的分工顺序各存各的。"), source),
+    h("section", { className: "cf" }, h("h3", {}, "分工"),
+      one("怎么决定做法", f.flow, [["host", "主持人：带着完整对话自己决定"], ["route", "先分类：只看这一句话（老办法）"]], (v) => (f.flow = v), "主持人方式：每句话先到主持人那里，它自己答，或者写明交给谁、怎么做，每个决定都写在对话里。先分类：由一个模型看一眼这句话，在几种做法里选一种。"),
+      h("div", { className: "cf-grid3" }, Object.keys(roles).map(chain)),
+      some("审查席", () => f.review_panel, (v) => (f.review_panel = v), "写完代码后固定请这几家审查：GPT 查逻辑和边界，Gemini 通读项目查遗漏，Claude 用全新会话看整体。缺席的由别家按同样的重点补上。"),
+      some("出方案", () => f.planners, (v) => (f.planners = v), "动手前由这两家各写一版方案，再合并并标出分歧。你点名的那家总会参与。"),
+      h("div", { className: "cf-sw2" }, sw(f, "approve_plan", "动手前先让我看计划", "协作开发时，计划写好先停下来等你点头或提意见，再开始改文件。"), sw(f, "dual_plan", "两家各出一版方案", "关掉就只出一版，更快更省，少了互相比对。"),
+        sw(f, "use_scout", "先请 Gemini 侦察项目", "动手前先让 Gemini 把项目通读一遍、写个简报，规划的人就不用自己翻。小项目可以关。"), sw(f, "auto_light", "简单的活自动用轻量型号", "判断出任务简单时，写代码和回答换成各家的轻量型号。审查始终用强的。")),
+      h("div", { className: "cf-row tight" }, num(f, "max_rounds", "审查不过最多返工", "审查没通过时，最多让它改几轮。到了还没过就停下来交给你。", "轮"), num(f, "step_timeout_s", "单步最长", "任何一步超过这么久就终止。", "秒"))),
+    ), h("div", { className: "conf-col" },
+    h("section", { className: "cf" }, h("h3", {}, "省额与记忆"),
+      sw(cfg.saver, "on", "额度不多时自动省着用", "开始省：只出一版方案、跳过侦察、少一席审查，小活换轻量型号，活优先派给额度多的一家。你点名的模型不会被换掉。"),
+      h("div", { className: "cf-col" }, num(cfg.saver, "low_pct", "剩余低于", "剩余额度低于这个百分比就开始省着用。", "% 开始省着用"), num(cfg.saver, "ask_pct", "剩余低于", "剩余额度低于这个百分比，协作开发和会审会先停下来问你。", "% 先停下来问我"), num(cfg.saver, "task_pct", "一个任务用掉", "一个任务已经用掉某家这么多个百分点的额度，就停下来问你。0 是不问。", "% 就问我")),
+      sw(f, "memory", "给每个项目记笔记", "任务做完后用轻量型号把目标、约定、进展记成笔记，以后在这个项目里开新对话会带上。存在本机。"),
+      h("div", { className: "cf-col" }, num(f, "compact_tokens", "对话超过", "对话累计超过这么多 token 就自动压缩：最早的几轮写成摘要，最初的要求和最近几轮保留原文。", "token 就压缩"))),
+    h("section", { className: "cf" }, h("h3", {}, "浏览器与检查"),
+      sw(cfg.browser, "control", "让模型操作内置浏览器", "打开后，你说“帮我在某个网站上找……”时，它会在右侧的浏览器里替你一步步操作。每碰一个新网站都会先问你；登录、输密码、付款它不会代做。只在桌面程序里可用。"),
+      tip(h("label", { className: "cft" }, h("span", {}, "一直允许的网站"), h("input", { type: "text", value: cfg.browser.sites.join("，"), placeholder: "用逗号隔开，例如 github.com", oninput: (e) => { cfg.browser.sites = e.target.value.split(/[，,\s]+/).filter(Boolean); touched(); } })), "这些网站模型可以直接操作，不用每次问你。"),
+      h("div", { className: "cf-col" }, sw(f, "screenshots", "改网页时自动截图给审查者看", "用系统自带的 Edge 在后台打开页面，截电脑和手机两种尺寸，交给能看图的那家审查。"), sw(f, "live_check", "让它们自己打开页面点一点", "审查者和写代码的人在内置浏览器里实际打开项目的预览页，把这次改的交互做一遍再下结论。只碰本机的预览页。"),
+        sw(cfg, "pass_api_keys", "把环境变量里的 API key 传给命令行", "默认不传：传了的话命令行可能绕过订阅、改成按量计费。")))));
+
+  // —— 技能与插件：两栏，各自在栏里滚 ——
+  const extBox = h("div", { className: "conf-ext" });
+  const ext = () => extBox.replaceChildren(h("div", { className: "ext-col" }, pluginCards()), h("div", { className: "ext-col" }, skillCards()));
+  const main = h("div", { className: "conf-body" }, model, grid);
+  const tabs = [["set", "配置"], ["ext", "技能与插件"]].map(([id, label]) => h("button", { type: "button", "data-tab": id, onclick: () => show(id) }, label));
+  function show(id) { me.tab = tab = id; main.hidden = id !== "set"; extBox.hidden = id !== "ext"; saveBtn.hidden = id !== "set"; for (const t of tabs) t.classList.toggle("on", t.dataset.tab === id); if (id === "ext") ext(); hint.textContent = id === "ext" ? "技能是你常说的一段要求，在输入框里打 / 就能用。插件是 MCP 服务，给三家模型加上新的工具。这一页改了立刻生效，不用点保存。" : REST; }
+  const REST = "把鼠标移到任何一项上，这里会说明它是干什么的。改完点右上角的“保存”。";
+  const close = act(async () => { if (dirty() && !(await ask({ title: "还有没保存的改动", text: "关掉配置，这些改动就丢了。", ok: "不保存，关掉", danger: true }))) return; configClose(); });
+  saveBtn.onclick = act(async () => {
+    // 这一页填的分工顺序是打开时那种策略的。开着的时候策略换了，照着存会把旧策略的顺序写进新策略里：先重画，让用户对着新的改。
+    if (!!S.claude?.advising !== shownFor) { toast("Claude 用的额度刚刚换了，分工也跟着换了。这一页已经刷新，请对着新的再改。"); return configOpen(tab); }
+    S = await api("config", mine()); store("picks", {}); side();
+    toast(!!S.claude?.advising !== shownFor ? `已保存。${strategyText()}` : "已保存"); // 状态更新可能比这里先到，把换策略的提示盖掉，所以连着一起说
+    configOpen(tab);
+  });
+  const el = h("div", { className: quiet ? "conf" : "conf fresh" }, h("header", { className: "conf-top" }, h("div", { className: "seg" }, tabs), h("span", { className: "grow" }), saveBtn, h("button", { onclick: close, title: "收起配置，回到面板（Esc）" }, icon("close", 16), "收起")), main, extBox, hint);
+  // 说明栏：鼠标或键盘走到哪一项，就说哪一项
+  el.addEventListener("animationend", (e) => { if (e.target === el) el.classList.remove("fresh"); }); // 滑进来只滑一次
+  const explain = (e) => { for (let n = e.target; n && n !== el; n = n.parentNode) if (TIPS.has(n)) return void (hint.textContent = TIPS.get(n)); };
+  el.addEventListener("pointerover", explain); el.addEventListener("focusin", explain);
+  el.addEventListener("pointerleave", () => (hint.textContent = tab === "ext" ? hint.textContent : REST));
+  // 后台状态变了（连上了、额度变了）：只更新会变的那几处，正在填的东西不动
+  function live() {
+    for (const [x, d] of ids.map((id, i) => [id, dots.children[i]])) d?.classList.toggle("lit", !!ready(x));
+    const s = who.querySelector(".slide-state"); if (s) { s.firstChild.className = `dot ${ready(ids[at]) ? "" : "off"}`; s.lastChild.textContent = said(ids[at]); }
+    source.textContent = S.claude?.advising ? `现在：借的是 Gemini 自带的那份${S.claude.why ? `（${S.claude.why}）` : ""}，Claude 只当顾问。` : `现在：用的是订阅的 Claude${S.claude?.why ? `（${S.claude.why}）` : ""}。`;
+    paintSky?.mark(ids[at]);
+  }
+  // 星图挪到配置页左边空出来的那一条里；窗口太窄、没有空的时候就让它留在原地（会被盖住）
+  // 整张配置页跟着窗口等比放大：窗口放到最大时不会缩在角上显得小。按 1500×830 的窗口算一倍，最多放到 1.6 倍。
+  function place() {
+    const w = skyCanvas.clientWidth, H = skyCanvas.clientHeight;
+    el.style.zoom = Math.max(1, Math.min(1.6, w / 1500, H / 830)).toFixed(3);
+    const free = el.getBoundingClientRect().left - skyCanvas.getBoundingClientRect().left;
+    const base = Math.min(H > 400 ? (w - 520) / 2 : w * 0.4, H * 0.5);
+    paintSky?.aim(free > 240 && base > 0 ? { x: free / 2 / w, y: 0.5, k: Math.max(0.28, Math.min(1, (free - 36) / (2.24 * base))) } : { x: 0.5, y: 0.43, k: 1 });
+  }
+  const me = { el, tab, at, shownFor, live, place, ext, close, slide: () => draw(), pick: (id) => { const i = ids.indexOf(id); if (i >= 0) { show("set"); turn(i - at); } } };
+  draw(); show(tab);
+  return me;
 }
+function configOpen(tab = "set") { conf = makeConf(tab, conf?.at || 0, !!conf); return usagePage(); }
+function configClose() { conf = null; paintSky?.aim({ x: 0.5, y: 0.43, k: 1 }); paintSky?.mark(null); return usagePage(); }
+addEventListener("resize", () => conf?.el.isConnected && conf.place());
+
+// —— 设置 —— 程序本身的事：开机自启、关窗口时怎么办、东西存在哪、桌宠、更新。和“怎么干活”有关的（模型、分工、省额）在面板的“配置”里。
+// 这一页每一项改了就生效，没有“保存”按钮。
+let autostart = null; // 开机自启的状态 { can, on }：要问过桌面外壳才知道
+function settingsPage() {
+  const cfg = S.config, shell = window.shell, inShell = !!shell?.autostart;
+  const set = (patch) => act(async () => { S = await api("config", patch); side(); petTell(); settingsPage(); })();
+  if (inShell && !autostart) shell.autostart().then((a) => { autostart = a; if (route.page === "settings") settingsPage(); });
+  const sw = (on, label, change, off = false) => h("label", { className: "sw" }, h("input", { type: "checkbox", checked: on, disabled: off, onchange: (e) => change(e.target.checked) }), h("i"), h("span", {}, label));
+  const folder = (label, path, ...acts) => h("div", { className: "place" }, h("span", {}, label), h("code", { title: path }, path), acts);
+  const open = (which) => h("button", { onclick: act(() => api("open-folder", { which })) }, "打开");
+  page("设置", "程序本身的设置。各家模型、分工、省额这些，在面板的“配置”里。",
+    h("div", { className: "row", style: "margin:-4px 0 6px" }, h("button", { onclick: () => { confWant = "set"; go("#/usage"); } }, icon("gauge", 16), "打开配置")),
+    h("section", { className: "card" }, h("h3", {}, "启动与关闭"),
+      sw(autostart?.on === true, "开机时自动启动", (on) => shell.autostart(on).then((a) => { autostart = a; settingsPage(); }), !autostart?.can),
+      h("p", { className: "small soft" }, !inShell ? "只在桌面程序里有。" : autostart && !autostart.can ? "只有安装版能设：现在是从源码运行的。" : "开机后只在右下角的托盘里出一个图标，不弹窗口；点图标就打开。"),
+      h("label", { className: "field" }, h("span", {}, "点窗口的关闭时"), h("select", { onchange: (e) => set({ app: { close: e.target.value } }) }, [["quit", "直接退出"], ["tray", "收到托盘里，接着在后台跑"]].map(([v, l]) => h("option", { value: v, selected: cfg.app.close === v }, l)))),
+      h("p", { className: "small soft" }, cfg.app.close === "tray" ? "窗口关了，星枢还在：右下角托盘里有它的图标，点一下回来，右键可以退出。桌宠也照常。" : "窗口关了就退出。还没做完的任务，后台会做完再走。托盘里的图标右键也能退出。", !inShell ? " 只在桌面程序里有。" : autostart && !autostart.tray ? " 这台电脑上没能放出托盘图标，所以关窗口还是会退出。" : "")),
+    h("section", { className: "card" }, h("h3", {}, "保存位置"),
+      folder("新项目默认放在", S.paths.works, h("button", { onclick: act(async () => { const { path } = await api("pick-folder", { initial: S.paths.works }); if (path) set({ app: { works: path } }); }) }, "更改…"), cfg.app.works && h("button", { onclick: () => set({ app: { works: "" } }) }, "恢复默认"), open("works")),
+      h("p", { className: "small soft" }, "你没选文件夹就让星枢做东西时，它会在这里新建一个项目文件夹。只影响以后新建的，已有的项目不会搬。"),
+      folder("对话、设置和资料库", S.paths.data, open("data")),
+      h("p", { className: "small soft" }, "这个文件夹不能在这里改：里面的对话记着附件和隔离副本的完整路径，搬了会对不上。要备份的话，退出星枢后把整个文件夹复制走就行。")),
+    h("section", { className: "card" }, h("h3", {}, "桌宠"),
+      sw(cfg.pet.on === true, "让大肥鱼（DeepSeek 娘的 Q 版）站在桌面上", (on) => set({ pet: { on } }), !shell?.pet),
+      h("label", { className: "field" }, h("span", {}, "大小"), h("select", { onchange: (e) => set({ pet: { size: Number(e.target.value) } }) }, [...SIZES, ...(SIZES.some(([, n]) => n === cfg.pet.size) ? [] : [[`${cfg.pet.size} 像素`, cfg.pet.size]])].map(([l, n]) => h("option", { value: n, selected: cfg.pet.size === n }, l)))),
+      h("p", { className: "small soft" }, shell?.pet ? "一个浮在所有窗口上面的小人，跟着星枢的状态演：有模型在干活时她也在忙，等你确认时来回踱步，做完了庆祝一下，闲着就自己玩。可以拖着走，右键有菜单。托盘图标的右键菜单里也能开关她。" : "只在桌面程序里有。")),
+    h("section", { className: "card" }, h("div", { className: "row" }, h("h3", {}, "更新"), h("span", { className: "grow small soft", role: "status" }, !S.update.enabled ? `${S.version}，从源码运行，不检查更新` : S.update.latest ? `现在是 ${S.version}，有新版 ${S.update.latest}` : S.update.error || (S.update.checked_at ? `${S.version}，已是最新版` : S.version)),
+      S.update.enabled && h("button", { onclick: act(async (e) => { const b = e.currentTarget; b.disabled = true; b.textContent = "正在检查……"; S = await api("update/check", {}); side(); settingsPage(); }) }, "检查更新")),
+      sw(cfg.update_check, "自动检查更新", (on) => set({ update_check: on })),
+      h("p", { className: "small soft" }, "每 6 小时到 GitHub 看一次有没有新版本，下载和安装都要你点了才做。换版本后第一次启动会先备份对话和设置。")));
+}
+// 关窗口时是收到托盘还是退出，由桌面外壳执行：把这个选择告诉它。变了才说。
+let prefsLast = "";
+function shellTell() { const close = S.config.app?.close || "quit"; if (window.shell?.prefs && close !== prefsLast) { prefsLast = close; window.shell.prefs({ close }); } }
 
 // —— 导航与同步 ——
 async function render() {
   closeMenu();
   const [, p = "new", id] = location.hash.split("/"), was = route.page;
   if (was === "new" && p !== "new") freshFolder = ""; // 离开新建页就忘掉，下次仍是不选
+  if (p === "models") { confWant = "ext"; return go("#/usage"); } // 旧的“模型与技能”页并进了面板的配置
   route = { page: p === "c" ? "chat" : p, id };
+  if (p !== "usage" && conf) { conf = null; paintSky?.aim({ x: 0.5, y: 0.43, k: 1 }); paintSky?.mark(null); }
   const cock = p === "usage", swap = (fn) => () => { document.body.classList.toggle("cockpit", cock); return fn(); };
   if (cock) {
     const u = await api("usage"); // 先取好数据，扩散时画面就是完整的
@@ -903,7 +1375,7 @@ async function render() {
     if (route.id !== id) return;
     run = next;
   } else run = null;
-  const show = swap(() => { side(); return run ? chatPage() : (({ library: libraryPage, models: pluginsPage, setup: setupPage, settings: settingsPage })[route.page] || newPage)(); });
+  const show = swap(() => { side(); return run ? chatPage() : (({ library: libraryPage, setup: setupPage, settings: settingsPage })[route.page] || newPage)(); });
   return was === "usage" ? sweep("sweep-out", show) : show();
 }
 addEventListener("hashchange", act(render));
@@ -912,12 +1384,80 @@ addEventListener("keydown", (e) => {
   if (e.key === "k") { e.preventDefault(); if (!document.querySelector("dialog")) find(); }
   if (e.key === "j") { e.preventDefault(); go("#/new"); }
 });
-addEventListener("keydown", (e) => { if (e.key === "Escape" && route.page === "usage" && !document.querySelector("dialog, .menu")) leavePanel(); });
+addEventListener("keydown", (e) => { if (e.key === "Escape" && route.page === "usage" && !document.querySelector("dialog, .menu")) { if (conf) conf.close(e); else leavePanel(); } });
+// —— 模型操作内置浏览器 —— 后台把动作排在状态里，这里接手：切到那个对话、打开浏览器面板，再交给桌面外壳在网页上做。
+const doing = new Set();
+const until = async (test, ms) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 80))) { const v = test(); if (v) return v; } return test(); };
+async function browserJob(job) {
+  if (!(await api("browser/take", { id: job.id })).ok) return;
+  let result;
+  try {
+    if (!window.shell?.browser) throw new Error("内置浏览器只有在星枢的桌面程序里才能被操作，现在是在普通浏览器窗口里打开的。不要再试了，告诉用户。");
+    // soft：审查或写完自己看一眼时的操作，不是你让它去操作浏览器的。你没在看这个对话，就不把界面抢过去
+    if (job.soft && (route.page !== "chat" || run?.id !== job.run)) throw new Error("用户现在没有在看这个对话，这次不打开浏览器。不要再试了，按截图和代码来。");
+    if (route.page !== "chat" || run?.id !== job.run) { open(job.run); await until(() => route.page === "chat" && run?.id === job.run, 6000); }
+    if (run?.id !== job.run) throw new Error("没能切到这个对话，动作没有做。");
+    const ready = () => { const v = document.querySelector("#panel .body.web webview:not([data-page])"); return v?.dataset.ready ? v : null; };
+    let cmd = job;
+    const own = typeof job.page === "string" && /^[a-z]{2,12}$/.test(job.page) ? job.page : "", host = () => document.querySelector("#panel .body.web");
+    if (own) { // 这一步有它自己的一页：几家同时在看网页，各用各的
+      if (panel !== "web" || !host()?.querySelector(".stage")) { panel = localStorage.panel = "web"; drawChat(); }
+      await until(() => host()?.querySelector(".stage") && host().origin !== undefined, 5000);
+      if (!host()?.querySelector(".stage")) throw new Error("右侧的浏览器面板没能打开，这个动作没有做。");
+      if (job.do === "open") { const v = agentPage(host(), own, job.url); await until(() => v.dataset.ready && !v.isLoading(), 9000); cmd = { ...job, do: "read" }; }
+      const v = agentPage(host(), own, "");
+      result = v?.dataset.ready ? await window.shell.browser({ ...cmd, target: v.getWebContentsId() }) : { url: "", text: "" };
+      return void (await api("browser/done", { id: job.id, result }).catch(() => {}));
+    }
+    if (job.do === "open") { // 打开网址走界面自己的那条路，外部网站和项目网页各用各的会话
+      const old = ready(), before = old ? old.getURL() : "";
+      openWeb(job.url);
+      await until(() => { const v = ready(); return v && (v !== old || v.isLoading() || v.getURL() !== before); }, 8000);
+      cmd = { ...job, do: "read" };
+    } else if (panel !== "web") { panel = localStorage.panel = "web"; drawChat(); await until(ready, 2500); }
+    const view = ready();
+    result = view ? await window.shell.browser({ ...cmd, target: view.getWebContentsId() }) : { url: "", text: "" };
+  } catch (e) { result = { error: e.message || String(e) }; }
+  await api("browser/done", { id: job.id, result }).catch(() => {});
+}
+// —— 桌宠 —— 桌宠窗口自己不取数据：这里把“该不该出来、现在该是什么样”讲给外壳，外壳转给它。只在桌面程序里有。
+const petWas = new Map();
+let petEvent = null, petLast = "";
+function petTell() {
+  if (!window.shell?.pet || !S) return;
+  const cfg = S.config.pet || { on: false, size: 220 }, short = (t) => (t.length > 26 ? t.slice(0, 25) + "…" : t);
+  for (const r of S.runs) { // 哪个对话刚从“在做”变成了别的：做完了庆祝一下，没做成叹口气；你自己停掉的不算
+    if (petWas.get(r.id) === "running" && !live(r) && ["done", "failed"].includes(r.last))
+      petEvent = { n: Date.now(), kind: r.last === "failed" ? "fail" : "done", text: `${r.last === "failed" ? "这一轮没做成" : r.status === "ready" ? "做好了，等你看一眼" : "做完啦"}：${short(r.title)}`, id: r.id };
+    petWas.set(r.id, r.status);
+  }
+  const waiting = S.runs.filter((r) => ["waiting_plan", "waiting_quota", "waiting_site"].includes(r.status)), running = S.runs.filter((r) => r.status === "running"), busy = S.bodies.filter((b) => b.busy).map((b) => b.label);
+  const fresh = petEvent && Date.now() - petEvent.n < 20000 ? petEvent : null; // 刚发生的事只说一小会儿，免得桌宠重开时又演一遍
+  const msg = {
+    on: cfg.on === true, size: cfg.size, mood: waiting.length ? "wait" : running.length ? "work" : "idle",
+    text: waiting.length ? `等你确认：${short(waiting[0].title)}` : running.length ? `${busy.join("、") || "星枢"}在忙：${short(running[0].title)}${running.length > 1 ? `\n还有 ${running.length - 1} 件在做` : ""}` : "",
+    open: (waiting[0] || running[0] || fresh)?.id || "", event: fresh && { n: fresh.n, kind: fresh.kind, text: fresh.text },
+    quota: S.bodies.map((b) => ({ label: b.label, left: left(b) })).filter((q) => q.left != null),
+  };
+  const key = JSON.stringify(msg);
+  if (key !== petLast) { petLast = key; window.shell.pet(msg); }
+}
+// 用户在桌宠上点的：点气泡回到那个对话；右键菜单里换大小、关掉它
+window.shell?.petAsk?.(act(async (what) => {
+  if (what.open) return go("#/c/" + what.open);
+  S = await api("config", { pet: what.off ? { on: false } : what.on ? { on: true } : { size: what.size } }); // on / off 也可能来自托盘图标的右键菜单
+  petTell();
+  if (route.page === "settings") settingsPage();
+}));
+function browserJobs() {
+  for (const job of S.browser?.jobs || []) if (!doing.has(job.id)) { doing.add(job.id); browserJob(job).finally(() => setTimeout(() => doing.delete(job.id), 120000)); }
+}
 async function sync() {
   for (;;) {
     try {
       const next = await api("changes?since=" + S.rev), moved = next.rev !== S.rev;
       S = next;
+      browserJobs(); petTell();
       if (!moved) continue;
       side();
       if (route.page === "chat" && run) {
@@ -936,6 +1476,7 @@ async function sync() {
   }
 }
 S = await api("state");
+browserJobs(); petTell();
 theme();
 booted = true;
 document.body.classList.toggle("folded", !!localStorage.folded || innerWidth < 760);

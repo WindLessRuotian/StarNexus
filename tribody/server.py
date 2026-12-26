@@ -12,12 +12,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import __version__, desktop, gitops, models, preview, shots
+from . import __version__, desktop, gitops, load, models, preview, shots
 from .bodies import IMAGES, make
+from .browser import Refused
 from .config import BODIES, FROZEN, ROOT, Config
-from .engine import Engine, Stop
+from .engine import LIVE, Engine, Stop
 from .governor import Governor
 from .update import Updater
 from .setup import Setup, refresh_path
@@ -28,18 +29,22 @@ WEB = ROOT / "web"
 MAX_BODY = 2_000_000
 MAX_UPLOAD = 100_000_000
 UPLOADS = ("/api/upload", "/api/library-upload")
-CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://*.localhost:*; media-src http://*.localhost:*; frame-src http: https:; frame-ancestors 'none'; base-uri 'none'"
+CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://*.localhost:*; media-src 'self' blob: http://*.localhost:*; frame-src http: https:; frame-ancestors 'none'; base-uri 'none'"
 
 
 class App:
-    def __init__(self, data: Path, demo: bool = False, overrides: dict | None = None, profile: dict | None = None):
-        self.demo, self.edition = demo, "顾问版" if profile else ""
-        self.config = Config(data / "config.json", overrides, profile)
+    def __init__(self, data: Path, demo: bool = False, overrides: dict | None = None):
+        self.demo, self.edition = demo, ""
         self.store = Store(data / "tribody.db")
+        self.config = Config(data / "config.json", overrides)
+        # 上次走的是哪种策略，这次启动先照旧，等检测完再定；用户在设置里指定了的，直接照指定的来。
+        choice = self.config.get()["workflow"]["claude_from"]
+        self.config.advise(choice == "agy" or (choice == "auto" and bool(self.store.kv_get("advising"))))
         self.gov = Governor(self.config, self.store)
         self.engine = Engine(self.config, self.store, self.gov, data)
         self.preview = preview.Preview(self._folder)
         self.engine.shoot = self._shooter
+        self.engine.site = self._site
         self.setup = Setup(self.config, self.gov, self.detect, self.store.bump, demo)
         self.updater = Updater(self.config, self.store.bump, data / "updates", FROZEN and not demo)
         self.closing = False  # 要装新版了，让后台尽快退出
@@ -66,6 +71,18 @@ class App:
             return got, page if got else "没截到图，审查者只看代码。"
 
         return go
+
+    def _site(self, run_id: str, changed: list[str] | None = None) -> str:
+        """这个对话的项目在预览服务上的地址，给模型去内置浏览器里实际打开用。
+        不给 changed：项目里已经有网页就返回根地址。给了 changed：返回这次改动该看的那一页；没有该看的，或者要靠开发服务器编译才能显示，返回空。"""
+        folder = self._folder(run_id)
+        pages = preview.pages(folder)
+        if changed is None:
+            return self.preview.origin(run_id) if pages else ""
+        page = shots.choose(changed, pages)
+        if not page or shots.needs_build((folder / page).read_text(encoding="utf-8", errors="replace")):
+            return ""
+        return f"{self.preview.origin(run_id)}/{quote(page)}"
 
     def image(self, path: str) -> tuple[bytes, str]:
         """界面显示截图和附件用；只给上传目录里的图片。"""
@@ -122,15 +139,50 @@ class App:
         return not self.closing and time.monotonic() - self._seen < 45 or self.busy()
 
     def state(self) -> dict[str, Any]:
-        return {"rev": self.store.rev, "demo": self.demo, "edition": self.edition, "version": __version__,
+        return {"rev": self.store.rev, "demo": self.demo, "edition": self.edition, "version": __version__, "claude": self.claude_from(),
+                "paths": {"data": str(self.engine.data), "works": str(self.engine.works), "works_default": str(self.engine._works)},
                 "config": self.config.get(), "bodies": self.gov.view(), "setup": self.setup.view(), "update": self.updater.view(), "runs": self.engine.summaries(),
                 "models": self.store.kv_get("models") or {}, "skills": self.engine.skills.all(),
+                "browser": {"jobs": self.engine.browser.pending()},  # 等桌面窗口去网页上做的动作
+                "plugins": self.engine.plugins.view(),
                 "deepseek": {"key": self.engine.deepseek.has_key(), "note": self.engine.deepseek.note,
                              "balance": self.engine.deepseek.balance, "balance_at": self.engine.deepseek.balance_at}}
+
+    def claude_from(self) -> dict[str, Any]:
+        """Claude 现在用的是哪份额度，为什么。给界面显示用。"""
+        choice, (installed, login) = self.config.get()["workflow"]["claude_from"], self.gov.native()
+        if choice != "auto":
+            why = "你在设置里指定的"
+        elif not self.config.advising:
+            why = ""
+        else:
+            why = "这台电脑上没装订阅版的 Claude" if installed is False else "订阅版的 Claude 没登录" if login is False else ""
+        return {"advising": self.config.advising, "choice": choice, "why": why, "installed": installed, "login": login}
+
+    def strategy(self) -> bool:
+        """定下 Claude 用哪份额度，也就定下走哪种策略：订阅的走常规策略，借 Gemini 自带的那份走顾问策略。返回是不是换了。
+        自动时：订阅的能用（装了，没被明确查出没登录）就用订阅的；不能用而 Gemini 能用，就借 Gemini 的；都不能用，按常规策略走，Claude 算缺席。
+        订阅额度临时用完不算“不能用”，那种情况照常按顺位换人。有对话正在进行时不换，等下次检测。"""
+        choice, (installed, login), (agy, agy_login) = self.config.get()["workflow"]["claude_from"], self.gov.native(), self.gov.facts("gemini")
+        if choice == "auto":
+            if installed is None:
+                return False  # 还没检测过，先照旧
+            want = not (installed and login is not False) and agy is True and agy_login is not False
+        else:
+            want = choice == "agy"
+        if want == self.config.advising or any(r["status"] in LIVE for r in self.engine.summaries()):
+            return False
+        self.config.advise(want)
+        self.store.kv_set("advising", want)
+        self.gov.forget("claude")
+        self.engine.forget_sessions("claude")
+        return True
 
     def detect(self) -> None:
         refresh_path()
         self.gov.detect()
+        if self.strategy():
+            self.gov.detect()  # Claude 换了来路，重新看它
         self.engine.deepseek.read_balance()
         self.store.kv_set("models", models.catalog(self.config.get()))
         self.store.bump()
@@ -200,6 +252,8 @@ class App:
             return {"docs": self.engine.docs.all(), "items": self.engine.outputs()}
         if path == ["usage"]:
             return self.usage()
+        if path == ["load"]:  # 本程序此刻占了多少 CPU 和内存（后台和它拉起来的进程；界面那几个进程由桌面外壳自己报）
+            return load.sample()
         raise KeyError
 
     def post(self, path: list[str], body: dict[str, Any]) -> Any:
@@ -221,17 +275,44 @@ class App:
                 eng.unqueue(run_id, str(body.get("message", "")))
             elif action == "go-on":
                 eng.go_on(run_id)
+            elif action == "site":
+                eng.decide_site(run_id, str(body.get("choice", "")))
             elif action == "fork":
                 return eng.fork(run_id)
+            elif action == "retract":  # 撤回这条消息和它后面的全部内容，把原话还给输入框
+                return eng.retract(run_id, str(body.get("turn", "")))
+            elif action == "restore":
+                eng.restore(run_id)
             elif action in ("cancel", "apply", "branch", "discard", "delete", "flush"):
                 getattr(eng, action)(run_id)
             else:
                 raise KeyError
             return {"ok": True}
+        if path == ["plugins"]:
+            name = str(body.get("name", "")).strip()
+            if not name and isinstance(body.get("line"), str):
+                from .plugins import parse
+                name = parse(body["line"])["name"]  # 粘贴的 JSON 里自带名字
+            if body.get("delete") is True:
+                eng.plugins.delete(name)
+            elif body.get("test") is True:
+                eng.plugins.probe(name)
+            else:
+                env = body.get("env")
+                if env is not None and (not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values())):
+                    raise ValueError("环境变量的格式不对")
+                eng.plugins.save(name, body.get("line") if isinstance(body.get("line"), str) else None, env,
+                                 enabled=body.get("enabled") if isinstance(body.get("enabled"), bool) else None,
+                                 build=body.get("build") if isinstance(body.get("build"), bool) else None, ask=body.get("ask") if isinstance(body.get("ask"), str) else None)
+            return self.state()
         if path == ["config"]:
+            body.pop("plugins", None)  # 插件能启动程序，只走上面那个专门的入口
             if any("command" in b for b in (body.get("bodies") or {}).values() if isinstance(b, dict)):
                 raise ValueError("不支持修改 command")
+            before = self.config.get()["workflow"]["claude_from"]
             self.config.update(body)
+            if self.config.get()["workflow"]["claude_from"] != before and self.strategy():  # 换了 Claude 的来路：马上按新的走，再在后台重新检测一遍
+                threading.Thread(target=self.detect, daemon=True).start()
             self.store.bump()
             return self.state()
         if path == ["detect"]:
@@ -259,6 +340,18 @@ class App:
             else:
                 raise KeyError
             return {"ok": True}
+        if path == ["browser", "take"]:  # 桌面窗口：这个动作我来做
+            return {"ok": eng.browser.take(str(body.get("id", "")))}
+        if path == ["browser", "done"]:
+            eng.browser.done(str(body.get("id", "")), body.get("result"))
+            return {"ok": True}
+        if path == ["notes"]:  # 只给 workspace 是读，带上 text 是改
+            workspace = eng.check_workspace(str(body.get("workspace") or ""))
+            if not workspace:
+                raise Stop("先选项目文件夹")
+            if "text" in body:
+                eng.notes.write(workspace, str(body["text"]))
+            return eng.notes.info(workspace)
         if path == ["skills"]:
             name = str(body.get("name", "")).strip()
             eng.skills.delete(name) if body.get("delete") is True else eng.skills.save(name, str(body.get("text", "")))
@@ -290,13 +383,16 @@ class App:
             else:
                 self.setup.start(path[1], path[2])
             return self.state()
-        if path == ["dictate"]:
-            return {"ok": desktop.dictate()}
         if path == ["open-file"]:
             desktop.open_file(self._find(str(body.get("scope") or ""), str(body.get("path") or ""))[0])
             return {"ok": True}
         if path == ["open-url"]:
             return {"ok": desktop.open_external(str(body.get("url") or ""))}
+        if path == ["open-folder"]:  # 只开这两个：数据文件夹，或者新项目默认放的那个文件夹
+            which = {"data": self.engine.data, "works": self.engine.works}.get(str(body.get("which")))
+            if which is None:
+                raise KeyError
+            return {"ok": desktop.open_folder(which)}
         if path == ["pick-folder"]:
             return {"path": desktop.pick_folder(str(body.get("initial") or ""))}
         if path == ["workspace"]:
@@ -359,6 +455,27 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
             url = urlsplit(self.path)
             if url.path == "/health":
                 return self._json(200, {"app": "tribody", "demo": app.demo, "version": __version__})
+            if url.path == "/browser-tool" and method == "POST":
+                # 命令行挂上的工具服务从这里进来。它没有页面令牌，认的是这一步专用、做完就作废的口令。
+                try:
+                    body = json.loads(raw or b"{}")
+                    return self._json(200, app.engine.browser.call(str(body.get("key", "")), str(body.get("tool", "")), body.get("args") if isinstance(body.get("args"), dict) else {}))
+                except Refused as exc:
+                    return self._json(200, {"error": str(exc)})
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "请求格式不对"})
+            if url.path == "/step-tools" and method == "POST":
+                # 转接插件的那个工具服务从这里进来，认的同样是这一步专用的口令。
+                try:
+                    body = json.loads(raw or b"{}")
+                    key, plugins = str(body.get("key", "")), app.engine.plugins
+                    if body.get("op") == "list":
+                        return self._json(200, {"tools": plugins.listing(key)})
+                    return self._json(200, plugins.call(key, str(body.get("tool", "")), body.get("args") if isinstance(body.get("args"), dict) else {}))
+                except Refused as exc:
+                    return self._json(200, {"error": str(exc)})
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "请求格式不对"})
             if not url.path.startswith("/api/"):
                 return self._static(url.path) if method == "GET" else self._json(404, {"error": "不存在"})
             if not secrets.compare_digest(self.headers.get("X-TriBody-Token", "").encode(), app.token.encode()):
@@ -384,8 +501,12 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
             return self._json(200, value)
 
         def _static(self, path: str) -> None:
-            file = (WEB / (path.lstrip("/") or "index.html")).resolve()
-            if not file.is_relative_to(WEB) or not file.is_file():
+            try:  # 文件名可能是中文（桌宠的动画），地址里是转过码的
+                file = (WEB / (unquote(path).lstrip("/") or "index.html")).resolve()
+                found = file.is_relative_to(WEB) and file.is_file()
+            except (OSError, ValueError):
+                found = False
+            if not found:
                 return self._json(404, {"error": "不存在"})
             data = file.read_bytes()
             if file.name == "index.html":
@@ -410,7 +531,9 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             super().server_bind()
 
-    return Server(("127.0.0.1", port), Handler)
+    server = Server(("127.0.0.1", port), Handler)
+    app.engine.browser.url = app.engine.plugins.url = f"http://127.0.0.1:{server.server_address[1]}"  # 工具服务回来找星枢时用
+    return server
 
 
 def start(app: App, port: int) -> ThreadingHTTPServer:
@@ -419,4 +542,5 @@ def start(app: App, port: int) -> ThreadingHTTPServer:
     threading.Thread(target=app.detect, daemon=True).start()
     threading.Thread(target=app.updater.tick, daemon=True).start()
     threading.Thread(target=app.keep_fresh, daemon=True).start()
+    app.engine.plugins.warm()
     return server

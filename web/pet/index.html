@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>星枢 · 桌宠</title>
+<style>
+  /* 整个窗口是透明的，只有动画里的人物和头顶的气泡看得见。 */
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; user-select: none; -webkit-user-select: none; cursor: default; }
+  body.preview { background: repeating-conic-gradient(#1b2230 0 25%, #232c3d 0 50%) 0 0 / 28px 28px; }
+  /* 画面贴着窗口底边，宽度占满；人物站在画面中间，头顶在画面高度的 18% 处，气泡就放在它上面一点。 */
+  #stage { position: absolute; left: 0; right: 0; bottom: 0; aspect-ratio: 16 / 9; }
+  video { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; pointer-events: none; }
+  video.on { opacity: 1; }
+  #say { position: absolute; left: 50%; bottom: 84%; transform: translateX(-50%); box-sizing: border-box; max-width: min(300px, 86%); width: max-content; padding: 7px 11px; border-radius: 12px; background: rgb(255 255 255 / .96); color: #1b2433; border: 1px solid rgb(27 36 51 / .14); box-shadow: 0 6px 18px rgb(0 0 0 / .22);
+    font: 12.5px/1.45 "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif; white-space: pre-line; overflow-wrap: anywhere; cursor: pointer; opacity: 0; translate: 0 6px; transition: opacity .25s, translate .25s; pointer-events: none; }
+  #say.on { opacity: 1; translate: 0 0; pointer-events: auto; }
+  #say::after { content: ""; position: absolute; left: 50%; bottom: -6px; width: 10px; height: 10px; margin-left: -5px; background: inherit; border: inherit; border-top: 0; border-left: 0; transform: rotate(45deg); }
+  @media (prefers-reduced-motion: reduce) { #say { transition: none; } }
+</style>
+</head>
+<body>
+<div id="stage"><video muted playsinline preload="auto"></video><video muted playsinline preload="auto"></video><div id="say" role="status"></div></div>
+<script type="module" src="pet.js"></script>
+</body>
+</html>

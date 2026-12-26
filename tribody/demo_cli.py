@@ -37,10 +37,30 @@ def respond(who, task, prompt):
     if task == "ping":
         return "OK", None
     if task == "route":
-        said = prompt.split("用户说：")[-1].split("action 四选一")[0]
-        action = "build" if re.search("写|做|改|加", said) else "chat"
+        said = prompt.split("用户说：")[-1].split("action 选一个")[0]
+        action = "browse" if "browse：" in prompt and re.search("帮我在|网页上点|填一下表", said) else "build" if re.search("写|做|改|加", said) else "chat"
         fresh = action == "build" and "项目文件夹：没有选" in prompt and "我项目" not in said
         return "", {"action": action, "target": "演练项目" if fresh else "", "who": "gemini" if "附上的文件" in prompt else "claude", "reason": "（演练）按关键词判断"}
+    if task == "host":  # 替身主持人：按字面猜该交给哪种做法。真模型是自己读了、想了再决定的
+        said = prompt.split("用户说：")[-1].strip()
+        if re.search("你们|三家|都看|都说|各自", said):
+            return "（演练）你是让几家都参与，所以请几家各自回答。\n@Claude @GPT " + said[:300], None
+        if re.search("帮我在|网页上点|填一下表", said):
+            return "（演练）这要在网页上替你动手。\n【星枢：操作浏览器】" + said[:300], None
+        if re.search("交给 ?GPT", said, re.I):
+            return "（演练）这件事 GPT 更合适。\n@GPT " + said[:300], None
+        if re.search("写|做|改|加", said):
+            fresh = "项目文件夹：没有选" in prompt and "我项目" not in said
+            return "（演练）这要改文件，我自己改不了，交给协作开发。\n【星枢：协作开发】" + ("项目名：演练项目\n" if fresh else "") + said[:300], None
+        return f"（演练）这是 {who} 替身当主持人时的预设回答，没有调用真实模型。", None
+    if task == "direct":  # 被用户单独点名：话里是要做东西就直接改文件，否则只回答
+        said = prompt.split("用户说：")[-1].strip()
+        if re.search("写|做|改|加", said):
+            Path("bill.py").write_text(GOOD, encoding="utf-8")
+            return "（演练）你点了我的名，我直接改好了：新建了 bill.py。", None
+        return f"（演练）这是 {who} 替身被点名后的回答，没有动任何文件。", None
+    if task == "wrap":
+        return "（演练）改动做好了：新增了 bill.py。审查的结论在上面，改动还在隔离副本里，等你点应用。", None
     if task == "scout":
         return "（演练）项目里只有 README.md，没有现成的账单代码，可以直接新建 bill.py。", None
     if task in ("plan", "merge"):
@@ -53,8 +73,8 @@ def respond(who, task, prompt):
     if task == "build":
         Path("bill.py").write_text(BAD, encoding="utf-8")
         return "（演练）新建了 bill.py。没有运行测试。", None
-    if task == "fix":
-        Path("bill.py").write_text(GOOD, encoding="utf-8")
+    if task == "fix":  # 让它“加注释”时真的多写一行，这样接着改的那一轮确实改了东西
+        Path("bill.py").write_text(GOOD + ("# 演练：按要求加的注释\n" if "加注释" in prompt else ""), encoding="utf-8")
         return "（演练）余数和人数校验都已补上。", None
     if task == "review":
         if "divmod" in prompt:
@@ -66,12 +86,40 @@ def respond(who, task, prompt):
         return "", {"verdict": "changes", "summary": "（演练）缺少人数校验。", "findings": [
             {"severity": "major", "file": "bill.py", "line": 3,
              "issue": "people 为 0 时抛出 ZeroDivisionError，验收条件要求明确报错。", "suggestion": "先校验并抛出 ValueError。"}]}
+    if task == "browse":  # 替身不会用工具，直接向星枢要一次页面，证明这条路是通的
+        import urllib.request
+        ask = json.dumps({"key": os.environ.get("XS_BROWSER_KEY", ""), "tool": "page_read", "args": {}}).encode()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(os.environ.get("XS_BROWSER_URL", "") + "/browser-tool", ask, {"Content-Type": "application/json"}), timeout=60) as res:
+                got = json.load(res)
+        except (OSError, ValueError) as exc:
+            got = {"error": str(exc)}
+        return "（演练）替身读了一次右侧的网页：" + str(got.get("error") or got.get("text") or "")[:300], None
+    if task == "compact":
+        return "（演练）这是替身写的摘要：前面几轮在讨论一个小项目。", None
+    if task == "note":
+        return "## 进展\n- （演练）替身记下了这一轮，不是模型写的。", None
     if task == "advise":
         return "", {"choice": "（演练）采用甲", "reason": "更平均", "risk": "", "next": "照做"}
     if task == "synth":
         return ("## 结论\n（演练）这是一段预设的综合结论，不是模型写的。\n\n## 共识\n三份回答都认为应该先小范围试行。\n\n"
                 "## 分歧\n回答乙更看重成本，其余两份更看重速度。\n\n## 仍不确定\n真实结论需要接入模型后才有。"), None
-    return f"（演练）这是 {who} 替身的预设回答，没有调用真实模型。", None
+    extra = ""
+    if os.environ.get("XS_PLUGINS_KEY"):
+        import urllib.request
+
+        def ask(body):
+            data = json.dumps({"key": os.environ["XS_PLUGINS_KEY"], **body}).encode()
+            with urllib.request.urlopen(urllib.request.Request(os.environ["XS_PLUGINS_URL"] + "/step-tools", data, {"Content-Type": "application/json"}), timeout=150) as res:
+                return json.load(res)
+
+        names = [t["name"] for t in ask({"op": "list"}).get("tools") or []]
+        extra = "可用的插件工具：" + "、".join(names)
+        hit = next((n for n in names if n in prompt), None)
+        if hit:  # 话里点了名的工具，替身就调用它一次
+            got = ask({"op": "call", "tool": hit, "args": {"text": "演练"}})
+            extra += "。调用结果：" + str(got.get("error") or " ".join(c.get("text", "") for c in got.get("content") or []))[:300]
+    return f"（演练）这是 {who} 替身的预设回答，没有调用真实模型。{extra}", None
 
 
 def main():
@@ -90,6 +138,8 @@ def main():
             {"name": "Gemini models", "buckets": [{"id": "gemini-weekly", "window": "weekly",
                                                    "remaining_fraction": 0.64, "reset_time": reset}]}]}}}))
 
+    if args[:1] == ["mcp"]:
+        return None  # 登记工具服务：演练里不用真登记
     if args[:1] == ["models"]:
         return None  # 演练模式没有可选的模型
 

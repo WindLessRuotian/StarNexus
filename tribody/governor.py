@@ -21,6 +21,7 @@ class Governor:
         self.store = store
         self._lock = threading.RLock()
         self._asked: dict[str, float] = {}
+        self._native: tuple[Any, Any] = tuple(store.kv_get("native") or (None, None))  # 订阅版 Claude：（装了没有，登录了没有）
         saved = store.kv_get("bodies") or {}
         self._state: dict[str, dict[str, Any]] = {
             b: {"installed": None, "login": None, "cool_until": 0, "note": "", "quota": [], "quota_at": 0,
@@ -48,11 +49,32 @@ class Governor:
                     st["quota"], st["quota_at"] = quota, time.time()
                 self._save()
 
-        threads = [threading.Thread(target=probe, args=(b,), daemon=True) for b in BODIES]
+        def subscription() -> None:
+            """顾问策略下 claude 这一家量的是 Gemini 自带的那份；订阅的那个在不在，要用常规策略里它的程序路径另外看一眼。"""
+            body = make("claude", self.config.peek(False))
+            installed = body.command() is not None
+            self._native = (installed, body.login_state() if installed else None)
+
+        borrowed = cfg["bodies"]["claude"].get("via") == "agy"
+        threads = [threading.Thread(target=probe, args=(b,), daemon=True) for b in BODIES] + ([threading.Thread(target=subscription, daemon=True)] if borrowed else [])
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+        if not borrowed:
+            self._native = self.facts("claude")
+        self.store.kv_set("native", list(self._native))
+
+    def native(self) -> tuple[bool | None, bool | None]:
+        """订阅版 Claude：（装了没有，登录了没有）；None 表示还不知道。"""
+        return self._native
+
+    def forget(self, name: str) -> None:
+        """这一家换了来路（Claude 从订阅换成 Gemini 自带的，或者换回来）：之前量到的安装、登录、额度、冷却都不作数了。"""
+        with self._lock:
+            self._state[name].update(installed=None, login=None, cool_until=0, note="", quota=[], quota_at=0, since=time.time())  # since：调用次数从这一刻起重新数，换来路之前用掉的不算在新的这份头上
+            self._asked.pop(name, None)
+            self._save()
 
     def refresh(self, name: str, older_than: float) -> None:
         """后台更新一家的剩余额度。GPT 只能在用过之后从会话记录里读，这里不处理。"""
@@ -111,7 +133,7 @@ class Governor:
         left = self._tightest(st)
         if left is not None and left < cfg["reserve_pct"]:
             return "reserve", f"额度剩 {left:g}%，低于保留线 {cfg['reserve_pct']}%"
-        if cfg["cap_5h"] and self.store.calls_since(name, time.time() - WINDOW_5H) >= cfg["cap_5h"]:
+        if cfg["cap_5h"] and self.store.calls_since(name, max(time.time() - WINDOW_5H, st.get("since", 0))) >= cfg["cap_5h"]:
             return "cap", f"5 小时内已用满 {cfg['cap_5h']} 次"
         return None
 

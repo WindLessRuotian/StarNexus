@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 from .bodies import LABELS, demo_command, make
-from .config import ADVISOR, BODIES, EDITION, FROZEN, HOME, ROOT, Config, data_dir
+from .config import BODIES, FROZEN, HOME, ROOT, Config, data_dir
 
 INSTALL = {
     "claude": ("irm https://claude.ai/install.ps1 | iex", "claude  （打开后按提示登录订阅账号；用 npm 装的写成 claude.cmd）"),
@@ -52,33 +52,17 @@ def demo_setup() -> tuple[Path, dict]:
     return data, overrides
 
 
-def advisor_setup() -> tuple[Path, dict]:
-    """顾问版有自己的数据目录。第一次用时沿用主版本里已经找到的程序路径和 DeepSeek key。"""
-    main, data = data_dir(), HOME / "data-advisor"
-    if not (data / "config.json").exists():  # 打包版的外壳会先建好这个文件夹
-        data.mkdir(parents=True, exist_ok=True)
-        saved = json.loads((main / "config.json").read_text(encoding="utf-8")) if (main / "config.json").exists() else {}
-        bins = {b: {"bin": saved.get("bodies", {}).get(b, {}).get("bin", "")} for b in ("gpt", "gemini")}
-        bins["claude"] = dict(bins["gemini"])  # 都是 agy
-        first = {"bodies": bins}
-        if (main / "deepseek.key").exists():
-            shutil.copyfile(main / "deepseek.key", data / "deepseek.key")  # 仍是加密的
-            first["workflow"] = {"router": "deepseek"}
-        (data / "config.json").write_text(json.dumps(first, ensure_ascii=False, indent=2), encoding="utf-8")
-    return data, {}
-
-
-def doctor(advisor: bool) -> int:
-    config = (Config(advisor_setup()[0] / "config.json", profile=ADVISOR) if advisor else Config()).get()
+def doctor() -> int:
+    config = Config().get()  # 查的是订阅版的三家；Claude 没装也能用：星枢会自动改借 Gemini 自带的那份 Claude 额度，只让它当顾问
     bad = 0
     for name in BODIES:
         body = make(name, config)
         cmd = body.command()
-        install, login = INSTALL["gemini" if config["bodies"][name].get("via") == "agy" else name]
+        install, login = INSTALL[name]
         print(f"\n{LABELS[name]}")
         if not cmd:
             bad += 1
-            print(f"  未安装。在 PowerShell 里运行：{install}\n  然后登录：{login}")
+            print(f"  未安装。在 PowerShell 里运行：{install}\n  然后登录：{login}" + ("\n  不装也行：Gemini 能用的话，会自动借它自带的那份 Claude 额度，Claude 只当顾问。" if name == "claude" else ""))
             continue
         version = body._query("--version")
         print(f"  程序：{' '.join(cmd)}\n  版本：{(version.stdout.strip() if version else '') or '读取失败'}")
@@ -100,6 +84,9 @@ def main() -> int:
         from .desktop import pick_window
         pick_window((sys.argv[2:] or [""])[0])
         return 0
+    if sys.argv[1:2] in (["browser-mcp"], ["plugins-mcp"]):  # 由三家命令行拉起：给模型提供操作内置浏览器的工具，或者转接用户装的插件
+        from . import browser_mcp
+        return browser_mcp.main(sys.argv[1] == "plugins-mcp")
     if sys.argv[1:2] == ["demo-cli"]:
         from . import demo_cli
         del sys.argv[1]
@@ -112,16 +99,15 @@ def main() -> int:
     parser.add_argument("command", nargs="?", default="app", choices=["app", "serve", "host", "doctor"],
                         help="app 打开桌面窗口；serve 只起服务；host 由安装版的外壳调用，没人用就退出；doctor 检查三个 CLI")
     parser.add_argument("--demo", action="store_true", help="演练模式：用内置替身走完整流程，不调用模型")
-    parser.add_argument("--advisor", action="store_true", default=EDITION == "advisor", help="顾问版：Claude 用反重力自带的额度，只当顾问；对话和设置单独存放")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     if args.command == "doctor":
-        return doctor(args.advisor)
+        return doctor()
 
     from . import desktop, server, update  # 延后导入，doctor 不需要它们
 
-    port = args.port or (8778 if args.demo else 8779 if args.advisor else 8777)
-    data, overrides = demo_setup() if args.demo else advisor_setup() if args.advisor else (data_dir(), {})
+    port = args.port or (8778 if args.demo else 8777)
+    data, overrides = demo_setup() if args.demo else (data_dir(), {})
     url = f"http://127.0.0.1:{port}/"
     if health(port):
         if args.command == "app":
@@ -132,7 +118,7 @@ def main() -> int:
     try:
         if FROZEN and not args.demo:
             update.backup(data)
-        app = server.App(data, args.demo, overrides, ADVISOR if args.advisor else None)
+        app = server.App(data, args.demo, overrides)
         srv = server.start(app, port)
     except OSError as exc:
         alert(f"端口 {port} 用不了：{exc}。可以加 --port 换一个。")

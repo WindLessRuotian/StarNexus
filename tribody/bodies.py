@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import FROZEN, helper
+from .config import FROZEN, ROOT, helper
 from .process import NO_WINDOW, run_stream
 
 LABELS = {"claude": "Claude", "gpt": "GPT", "gemini": "Gemini"}
@@ -30,6 +30,16 @@ READ_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
 # 2026-12-26 实测：只有显式的拒绝规则能真正挡住写文件和跑命令。
 AGY_READ_ONLY = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
 IMAGES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+# 操作浏览器的那一步：照样不许写文件和跑命令，工具只放行星枢自己的这一组。
+# 实测只有“服务名/*”这种写法管用，“服务名*”“服务名:*”都不行。
+AGY_BROWSE = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)"], "allow": ["mcp(xs_browser/*)"]}})
+TOOLS = "xs_browser"    # 操作内置浏览器的工具服务，三家都叫这个名字
+PLUGINS = "xs_plugins"  # 转接用户装的插件的工具服务
+
+
+def tool_server(kind: str = "browser-mcp") -> tuple[list[str], dict[str, str]]:
+    """工具服务怎么启动。源码运行时它是在别的目录里被命令行拉起的，得告诉它星枢的代码在哪。"""
+    return helper(kind), ({} if FROZEN else {"PYTHONPATH": str(ROOT)})
 
 Progress = Callable[[str, str], None]  # (tool|text, 内容)
 
@@ -85,11 +95,22 @@ _VERBS = {"Read": "读", "view_file": "读", "read_file": "读", "Grep": "搜索
 def tool_line(name: str, params: dict[str, Any]) -> str:
     """把各家的工具调用写成人能看懂的一行，长路径只留最后两段。"""
     keys = {k.lower().replace("_", ""): v for k, v in params.items() if isinstance(v, str) and v.strip()}
+    nums = {k.lower().replace("_", ""): v for k, v in params.items() if isinstance(v, int) and not isinstance(v, bool)}
+    short = lambda p: "/".join(re.split(r"[\\/]+", p.rstrip("\\/"))[-2:]) if re.match(r"^([A-Za-z]:[\\/]|/)", p) else p
+    verb = _VERBS.get(name, name)
+    # 搜索要把搜的词写出来：在同一个文件里先后搜几个不同的词很常见，只写文件名的话，看上去像同一件事做了好几遍。
+    what = next((keys[k] for k in ("pattern", "query") if k in keys), "").strip().split("\n")[0] if verb in ("搜索", "找文件") else ""
+    if what:
+        where = next((keys[k] for k in ("path", "searchpath", "searchdirectory", "directorypath") if k in keys), "").strip()
+        return f"{verb} “{what[:100]}”" + (f" · {short(where)[:80]}" if where else "")
+    # 大文件是分段读的：读到第几行也写出来，不然同一个文件名会连着出现好几次。
+    start, count, end = nums.get("offset") or nums.get("startline"), nums.get("limit"), nums.get("endline")
+    part = (f"（第 {start}–{end or start + count - 1} 行）" if start and (end or count) else f"（第 {start} 行起）" if start else f"（前 {count} 行）" if count else "") if verb == "读" else ""
     detail = next((keys[k] for k in ("filepath", "absolutepath", "targetfile", "path", "directorypath", "commandline", "command", "pattern", "query",
                                      "searchpath", "searchdirectory", "url", "description") if k in keys), "").strip().split("\n")[0]
     if re.match(r"^([A-Za-z]:[\\/]|/)", detail) and " " not in name:
         detail = "/".join(re.split(r"[\\/]+", detail.rstrip("\\/"))[-2:])
-    return f"{_VERBS.get(name, name)} {detail[:160]}".strip()
+    return f"{verb} {detail[:160]}{part}".strip()
 
 
 def parse_reset(text: str, now: datetime | None = None) -> float | None:
@@ -135,6 +156,11 @@ class Body:
         self.pass_api_keys = pass_api_keys
         self.folders: list[Path] = []  # 附件所在的文件夹，只放行这几个
         self.images: list[Path] = []
+        # 这一步允许操作内置浏览器时，这里是工具服务要的地址和口令（见 browser.py）。
+        # 三家 2026-12-26 都实测过：后台模式下能调到工具，各自要的写法不一样，见各自的 args。
+        self.browser: dict[str, str] | None = None
+        # 这一步能用插件时，这里是转接服务要的地址和口令（见 plugins.py）。
+        self.plugins: dict[str, str] | None = None
 
     # —— 找程序 ——
     def known_paths(self) -> list[Path]:
@@ -179,7 +205,23 @@ class Body:
             for key in API_KEYS:
                 env.pop(key, None)
         env["PYTHONUTF8"] = "1"
+        env.update(self.browser or {})
+        env.update(self.plugins or {})
         return env
+
+    def servers(self) -> list[tuple[str, list[str], dict[str, str], dict[str, str]]]:
+        """这一步要挂的工具服务：(名字, 启动命令, 固定的环境变量, 这一步专用的地址和口令)。"""
+        out = []
+        for name, kind, step in ((TOOLS, "browser-mcp", self.browser), (PLUGINS, "plugins-mcp", self.plugins)):
+            if step:
+                out.append((name, *tool_server(kind), step))
+        return out
+
+    def attach(self, scratch: Path) -> None:
+        """开跑前把工具服务挂上；怎么挂由各家自己定。"""
+
+    def detach(self) -> None:
+        """跑完收尾。"""
 
     def _query(self, *args: str, timeout: float = 30) -> subprocess.CompletedProcess | None:
         cmd = self.command()
@@ -238,11 +280,14 @@ class Body:
                 self.on_event(ev, out, progress)
 
         try:
+            if self.servers():
+                self.attach(scratch)
             proc = run_stream([*cmd, *self.args(write, model, session, schema_file)], cwd, self.stdin(prompt if write else prompt + self.read_hint),
                               on_line, self.env(), cancel, float(self.cfg["idle_timeout_s"]), total_timeout)
         except OSError as exc:
             return Result(False, status="error", error=f"启动失败：{exc}")
         finally:
+            self.detach()
             if schema_file:
                 schema_file.unlink(missing_ok=True)
         out.seconds = proc.seconds
@@ -278,15 +323,31 @@ class Claude(Body):
         return ["node_modules/@anthropic-ai/claude-code/bin/claude.exe",
                 "node_modules/@anthropic-ai/claude-code/cli.js"]
 
+    _spec: Path | None = None
+
+    def attach(self, scratch):
+        scratch.mkdir(parents=True, exist_ok=True)
+        self._spec = scratch / f"tools-{time.time_ns()}.json"
+        self._spec.write_text(json.dumps({"mcpServers": {name: {"command": cmd[0], "args": cmd[1:], "env": {**extra, **step}} for name, cmd, extra, step in self.servers()}}), encoding="utf-8")
+
+    def detach(self):
+        if self._spec:
+            self._spec.unlink(missing_ok=True)  # 里面有这一步的口令
+            self._spec = None
+
     def args(self, write, model, session, schema_file):
-        args = ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"]
+        args, ours = ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"], [f"mcp__{name}" for name, *_ in self.servers()]
+        if ours and self._spec:
+            args += ["--mcp-config", str(self._spec)]
         for folder in self.folders:
             args += ["--add-dir", str(folder)]
         args += ["--permission-prompts", "none"]
         if write:
             args += ["--permission-mode", "auto" if self.cfg.get("allow_commands") else "acceptEdits"]
+            if ours:
+                args += ["--allowedTools", ",".join(ours)]
         else:
-            args += ["--tools", READ_TOOLS, "--allowedTools", READ_TOOLS]
+            args += ["--tools", READ_TOOLS, "--allowedTools", ",".join([READ_TOOLS, *ours])]
         if model:
             args += ["--model", model]
         if self.cfg.get("effort"):
@@ -354,7 +415,14 @@ class Codex(Body):
     def args(self, write, model, session, schema_file):
         # -i 可以接多个值，后面必须紧跟别的开关，否则会吞掉子命令。
         images = [x for p in self.images for x in ("-i", str(p))]
-        args = ["exec", *images, "--json", "--skip-git-repo-check", "--sandbox", "workspace-write" if write else "read-only"]
+        tools = []
+        lit = lambda s: json.dumps(s, ensure_ascii=False)  # JSON 字符串的写法正好也是合法的 TOML 字符串
+        for name, cmd, extra, step in self.servers():
+            env = ",".join(f"{k}={lit(v)}" for k, v in {**extra, **step}.items())
+            for key, value in (("command", lit(cmd[0])), ("args", "[" + ",".join(map(lit, cmd[1:])) + "]"), ("env", "{" + env + "}"),
+                               ("default_tools_approval_mode", '"approve"'), ("tool_timeout_sec", "240")):
+                tools += ["-c", f"mcp_servers.{name}.{key}={value}"]
+        args = ["exec", *tools, *images, "--json", "--skip-git-repo-check", "--sandbox", "workspace-write" if write else "read-only"]
         if os.name == "nt":
             # 没选沙箱时，Codex 在 Windows 上会悄悄把可写降成只读，连读文件的命令也会被拒。
             args += ["-c", "features.prefer_mxc=true"]
@@ -435,8 +503,11 @@ class Gemini(Body):
         return ([Path(local) / "agy/bin/agy.exe"] if local else []) + [Path.home() / ".local/bin/agy"]
 
     def args(self, write, model, session, schema_file):
-        args = ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox"]
-        args += ["--mode", "accept-edits"] if write else ["--settings", AGY_READ_ONLY]
+        args, ours = ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox"], [f"mcp({name}/*)" for name, *_ in self.servers()]
+        if write:  # 写代码的那一步：照常放行编辑；装了能在这一步用的插件，就只多放行那一组工具
+            args += ["--mode", "accept-edits", *(["--settings", json.dumps({"permissions": {"allow": ours}})] if ours else [])]
+        else:
+            args += ["--settings", json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)"], "allow": ours}}) if ours else AGY_READ_ONLY]
         for folder in self.folders:
             args += ["--add-dir", str(folder)]
         if model:
@@ -448,6 +519,23 @@ class Gemini(Body):
         if session:
             args += ["--conversation", session]
         return args
+
+    def attach(self, scratch):
+        """agy 的工具服务只能登记在它的全局设置里；这一步的地址和口令靠进程环境传下去。已经登记好就不重复。"""
+        try:
+            known = json.loads((Path.home() / ".gemini/config/mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
+        except (OSError, ValueError, KeyError, TypeError):
+            known = {}
+        for name, cmd, extra, _ in self.servers():
+            have = known.get(name) if isinstance(known, dict) else None
+            if isinstance(have, dict) and (have.get("command"), have.get("args"), have.get("env") or {}, bool(have.get("disabled"))) == (cmd[0], cmd[1:], extra, False):
+                continue
+            self._query("mcp", "add", *[x for k, v in extra.items() for x in ("--env", f"{k}={v}")], name, "--", *cmd)
+
+    def forget_tools(self) -> None:
+        """把登记的工具服务撤掉，免得用户自己用 agy 时看到一组用不了的工具。"""
+        for name in (TOOLS, PLUGINS):
+            self._query("mcp", "remove", name)
 
     def stdin(self, prompt):
         return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
@@ -518,8 +606,12 @@ CLASSES = {"claude": Claude, "gpt": Codex, "gemini": Gemini}
 
 
 def make(name: str, config: dict[str, Any]) -> Body:
-    kind = AgyClaude if name == "claude" and config["bodies"]["claude"].get("via") == "agy" else CLASSES[name]
-    return kind(config["bodies"][name], bool(config.get("pass_api_keys")))
+    borrowed, own = name == "claude" and config["bodies"]["claude"].get("via") == "agy", config["bodies"][name]
+    if borrowed and not own.get("bin"):  # 借的是 Gemini 自带的那份：程序就是 Gemini 那个 agy，没单独指路径就跟着它
+        own = {**own, "bin": config["bodies"]["gemini"].get("bin", "")}
+    if borrowed and own.get("command") == demo_command("claude"):  # 演练模式：借来的 Claude 说的是 agy 那种话，替身也得换成说那种话的
+        own = {**own, "command": demo_command("gemini")}
+    return (AgyClaude if borrowed else CLASSES[name])(own, bool(config.get("pass_api_keys")))
 
 
 def demo_command(name: str) -> list[str]:

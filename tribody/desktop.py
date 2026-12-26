@@ -56,22 +56,20 @@ def open_file(path: Path) -> None:
     os.startfile(path)
 
 
-def dictate() -> bool:
-    """按下 Win+H，叫出 Windows 自带的语音输入；文字会进到当前光标处。"""
-    if os.name != "nt":
-        return False
-    import ctypes
-    win, letter, up = 0x5B, 0x48, 2
-    for key, flag in ((win, 0), (letter, 0), (letter, up), (win, up)):
-        ctypes.windll.user32.keybd_event(key, 0, flag, 0)
-    return True
-
-
 def open_external(url: str) -> bool:
     """用系统默认浏览器打开。只接受网页地址，不让界面借此启动别的程序。"""
     if not url.startswith(("http://", "https://")):
         raise ValueError("只能打开 http 或 https 开头的网址")
     return webbrowser.open(url)
+
+
+def open_folder(path: Path) -> bool:
+    """在资源管理器里打开一个文件夹。给哪个文件夹由调用的地方定，界面传不了任意路径。"""
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        os.startfile(str(path))  # noqa: S606 这里只会是星枢自己的数据文件夹或作品文件夹
+        return True
+    return webbrowser.open(path.as_uri())
 
 
 def pick_window(initial: str) -> None:

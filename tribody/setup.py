@@ -69,9 +69,11 @@ class Setup:
         self._jobs: dict[str, dict[str, Any]] = {}
 
     def names(self) -> list[str]:
-        """顾问版的 Claude 和 Gemini 共用 agy，不单独列。"""
-        shared = self.config.get()["bodies"]["claude"]["via"] == "agy"
-        return ["git", *([] if shared else ["claude"]), "gpt", "gemini"]
+        return ["git", "claude", "gpt", "gemini"]
+
+    def _body(self, name: str) -> Body:
+        """这里装的、登录的 Claude 说的都是订阅版那个程序：即使眼下借的是 Gemini 自带的那份，也按常规策略里的路径找它。"""
+        return make(name, self.config.peek(False) if name == "claude" else self.config.get())
 
     def view(self) -> list[dict[str, Any]]:
         out = []
@@ -82,7 +84,7 @@ class Setup:
             if name == "git":
                 row["installed"], row["login"] = shutil.which("git") is not None, True
             else:
-                row["installed"], row["login"] = self.gov.facts(name)
+                row["installed"], row["login"] = self.gov.native() if name == "claude" else self.gov.facts(name)
             out.append(row)
         return out
 
@@ -140,13 +142,13 @@ class Setup:
         finally:
             timer.cancel()
         refresh_path()
-        found = shutil.which("git") if name == "git" else make(name, self.config.get()).command()
+        found = shutil.which("git") if name == "git" else self._body(name).command()
         if found:
             return ""
         return f"没有装成（退出码 {code}）。看看上面的输出；多半是网络连不上官方下载地址。"
 
     def _login(self, name: str, job: dict[str, Any]) -> str:
-        body = make(name, self.config.get())
+        body = self._body(name)
         cmd = body.command()
         if not cmd:
             return "还没安装"

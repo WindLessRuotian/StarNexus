@@ -18,27 +18,37 @@ from typing import Any
 
 from . import gitops, intent, models, preview, prompts
 from .bodies import IMAGES, LABELS, Body, Result, make
+from .browser import Browser
 from .config import FROZEN, Config, data_dir, validate
 from .governor import Governor
 from .documents import Library, keep
+from .notes import Notes
+from .plugins import Plugins
 from .process import run_stream
 from .router import DeepSeek, clean
 from .skills import Skills
 from .store import Store
 from .viewer import Viewer
 
-MODES = ("auto", "solo", "council", "build")
-LIVE = ("running", "waiting_plan", "waiting_quota")
-SMALL = ("answer", "scout", "synth", "route")  # 小活：额度偏低时可以用省的型号
+MODES = ("auto", "solo", "council", "build", "browse")
+LIVE = ("running", "waiting_plan", "waiting_quota", "waiting_site")
+SMALL = ("answer", "scout", "synth", "route", "host")  # 小活：额度偏低时可以用省的型号
 SERIOUS = ("blocker", "major")
 TAIL = 6000
+NOTED = ("scout", "plan", "build", "answer", "host")  # 这几步开新会话时带上项目笔记
 ERRORS = {"quota": "额度用完", "auth": "需要登录", "missing": "未安装", "hang": "卡住", "timeout": "超时", "error": "出错"}
 VERDICTS = {
     "pass": "其他厂商的模型审查过，没有未解决的严重问题", "same_vendor": "审查者和主笔来自同一家，独立性有限",
     "unreviewed": "没有人审查过", "open_issues": "最后审查仍有意见，等用户决定", "empty": "没有改动任何文件",
-    "unfinished": "中途停下，改动没有审查完",
+    "unfinished": "中途停下，改动没有审查完", "direct": "你点名让它直接做的，没有出方案，也没有别家审查",
 }
 OUTCOMES = {"applied": "已应用到项目", "branched": "已存为分支", "discarded": "已丢弃"}
+
+
+def estimate(text: str) -> int:
+    """估算 token 数：中日韩文字大约一字一个，其他大约三个半字符一个。只用来判断要不要压缩，不求精确。"""
+    wide = sum(1 for c in text if c > "\u2e7f")
+    return wide + (len(text) - wide) * 2 // 7
 
 
 class Cancelled(Exception):
@@ -57,8 +67,16 @@ class Engine:
         self.deepseek = DeepSeek(self.data)
         self.viewer = Viewer(self.data / "cache")
         self.docs = Library(self.data / "library", store, self.viewer.office_pdf)
+        gitops.SHADOWS = self.data / "shadow"  # 不是 git 仓库的文件夹，版本记录放这里
+        self.notes = Notes(self.data / "memory")
+        self.browser = Browser(store.bump, config)
+        self.plugins = Plugins(config, self.data, store.bump)
+        self._tools_out = False
+        self._asking = threading.Lock()  # 一次只问用户一件事（会审时三家同时在跑）
+        self._noting = threading.Lock()  # 笔记一次只让一个人写
+        self._quit = threading.Event()
         # 自动新建的项目放在显眼的地方，别埋在 data 里。
-        self.works = Path.home() / "Documents" / "星枢作品" if FROZEN else self.data.parent / "作品" if self.data.name == "data" else self.data / "作品"
+        self._works = Path.home() / "Documents" / "星枢作品" if FROZEN else self.data.parent / "作品" if self.data.name == "data" else self.data / "作品"
         self._lock = threading.RLock()
         self._runs: dict[str, dict[str, Any]] = {}
         self._cancel: dict[str, threading.Event] = {}
@@ -66,6 +84,7 @@ class Engine:
         self._saved_at: dict[str, float] = {}
         # 给网页截图的函数，由服务端接上：(对话编号, 改动的文件, 存放文件夹, 取消信号) → (截图, 说明)
         self.shoot = None
+        self.site = None  # 服务起来后填上：(对话, 改了哪些文件) → 该看的网页在预览服务上的地址
         for run in store.load_runs():
             if "turns" not in run:
                 continue  # 0.1 版的记录没有对话结构，留在库里不显示
@@ -77,11 +96,17 @@ class Engine:
                 store.save_run(run)
             self._runs[run["id"]] = run
 
+    @property
+    def works(self) -> Path:
+        """让星枢自己新建项目时放在哪：设置里指定了就用指定的，否则用默认的那个显眼的地方。"""
+        chosen = self.config.get()["app"]["works"]
+        return Path(chosen) if chosen else self._works
+
     # —— 读取 ——
     def summaries(self) -> list[dict[str, Any]]:
         keys = ("id", "title", "status", "created", "updated", "workspace", "rev", "pinned", "parent")
         with self._lock:
-            return [{k: r.get(k) for k in keys} for r in sorted(self._runs.values(), key=lambda r: -r["updated"])]
+            return [{**{k: r.get(k) for k in keys}, "last": r["turns"][-1]["status"] if r["turns"] else ""} for r in sorted(self._runs.values(), key=lambda r: -r["updated"])]
 
     def _run(self, run_id: str) -> dict[str, Any]:
         run = self._runs.get(run_id)
@@ -91,7 +116,11 @@ class Engine:
 
     def get(self, run_id: str) -> dict[str, Any]:
         with self._lock:
-            return json.loads(json.dumps(self._run(run_id)))
+            run = self._run(run_id)
+            cut = run.get("cut")  # 撤回后留着备恢复的那几轮不往外送，只说有几条、头一句是什么
+            out = json.loads(json.dumps({**run, "cut": None}))
+            out["cut"] = {"count": len(cut["turns"]), "text": cut["turns"][0]["text"][:80], "at": cut["at"]} if cut else None
+            return out
 
     def search(self, text: str) -> list[dict[str, Any]]:
         needle, out = text.strip().lower(), []
@@ -220,11 +249,10 @@ class Engine:
             raise Stop("未知的模式")
         if not text:
             raise Stop("先写点什么")
-        if mode == "build":
-            if not workspace:
-                raise Stop("协作开发需要先选项目文件夹")
-            if not gitops.repo_root(Path(workspace)):
-                raise Stop("这个文件夹还不是 git 仓库，星枢需要 git 来隔离和还原改动")
+        if mode == "browse" and not self.config.get()["browser"]["control"]:
+            raise Stop("先在设置里打开“让模型操作内置浏览器”")
+        if mode == "build" and not workspace:
+            raise Stop("协作开发需要先选项目文件夹")
         flow = self.config.get()["workflow"]
         chosen = options.get("body") in LABELS  # 用户点名要谁
         clean = {"body": options["body"] if chosen else self.config.get()["roles"]["answer"][0], "chosen": chosen, "model": str(options.get("model") or ""), "effort": str(options.get("effort") or ""),
@@ -265,7 +293,7 @@ class Engine:
         now = time.time()
         run = {"id": time.strftime("%m%d-") + uuid.uuid4().hex[:6], "title": msg["text"].splitlines()[0][:40], "workspace": workspace,
                "status": "idle", "created": now, "updated": now, "rev": 0, "pinned": False, "parent": None, "turns": [], "queue": [],
-               "sessions": {}, "plan": None, "changed": [], "builder": None, "base": None, "root": None, "tree": None}
+               "sessions": {}, "plan": None, "changed": [], "builder": None, "base": None, "root": None, "tree": None, "digest": None, "cut": None}
         with self._lock:
             self._runs[run["id"]] = run
             self._begin(run, msg)
@@ -300,7 +328,9 @@ class Engine:
         now = time.time()
         turn = {**msg, "asked": msg["mode"], "open": "", "need": "", "created": "", "at": now, "ended": None, "status": "running", "steps": [], "result": "", "error": "", "verdict": None,
                 "changed": [], "open": [], "outcome": None, "branch": None, "patch": None, "sources": {}, "rating": None, "lead": None, "notes": [],
-                "quota_from": {b: self.gov.left(b) for b in LABELS}, "asked_for": [], "light": False}
+                "quota_from": {b: self.gov.left(b) for b in LABELS}, "asked_for": [], "light": False, "ask_site": "", "ask_do": "", "ask_always": False}
+        self._drop_cut(run)  # 发了新消息，之前撤回的内容就不能再恢复了
+        turn["before"] = self._before(run)
         run["turns"].append(turn)
         run.update(status="running", updated=now)
         self._cancel[run["id"]] = threading.Event()
@@ -311,10 +341,12 @@ class Engine:
                 saved.update(check=msg["options"]["check"], setup=msg["options"]["setup"])
             self.config.update({"projects": {run["workspace"]: saved}})
         self._touch(run)
-        work = {"auto": self._auto, "build": self._build, "council": self._council, "solo": self._solo}[msg["mode"]]
+        work = {"auto": self._auto, "build": self._build, "council": self._council, "solo": self._solo, "browse": self._browse}[msg["mode"]]
         page = intent.page(msg["text"])
         if page:  # 整句话就是打开网页，哪种模式都直接打开
             work = lambda r, t: self._open(t, page)
+        else:  # 真要干活之前，先看对话是不是长到该压缩了
+            work = lambda r, t, real=work: (self._compact(r, t), real(r, t))[1]
         threading.Thread(target=self._guard, args=(run, turn, work), daemon=True).start()
 
     def _guard(self, run: dict[str, Any], turn: dict[str, Any], work) -> None:
@@ -339,6 +371,7 @@ class Engine:
             if status == "done" and run["queue"]:
                 self._begin(run, run["queue"].pop(0))
         self._touch(run)
+        self._note_later(run, turn)
 
     def cancel(self, run_id: str) -> None:
         with self._lock:
@@ -347,6 +380,127 @@ class Engine:
                 raise Stop("现在没有在进行的任务")
             self._cancel[run_id].set()
             self._decide[run_id].put(("cancel", ""))
+
+    def forget_sessions(self, body: str) -> None:
+        """这一家换了来路（比如 Claude 从订阅换成 Gemini 自带的那份），以前的会话接不上了：都作废，下次带着对话内容重新开。"""
+        with self._lock:
+            hit = [run for run in self._runs.values() if run["sessions"].pop(body, None)]
+            for run in hit:
+                self.store.save_run(run)
+
+    # —— 撤回 ——
+    # 撤回一条消息 = 把它和它后面的全部内容从对话里移走，对话回到发这条消息之前的样子。
+    # 为了回得去，每一轮开始时记一笔“此刻的样子”（_before）；为了能反悔，移走的东西先留在 run["cut"] 里，发下一条消息时才真丢。
+    _KEPT = ("status", "plan", "builder", "changed", "task", "base", "root", "tree", "shadow", "sessions", "digest", "workspace")
+
+    def _before(self, run: dict[str, Any]) -> dict[str, Any]:
+        """一轮开始前记下：项目绑的是哪个文件夹，有没有还没处理的隔离副本、它停在哪个提交、改动卡片挂在哪一轮上。"""
+        tree = run.get("tree") if run.get("tree") and Path(run["tree"]).is_dir() else None
+        seen = {"workspace": run["workspace"], "tree": tree, "head": None, "plan": None, "builder": None, "task": None, "changed": [], "holder": None}
+        if tree:
+            try:
+                seen["head"] = gitops.head(Path(tree))
+            except (gitops.GitError, OSError):
+                pass
+            seen.update(plan=run["plan"], builder=run["builder"], task=run.get("task"), changed=run["changed"],
+                        holder=next((t["id"] for t in reversed(run["turns"]) if t["changed"] and not t["outcome"]), None))
+        return seen
+
+    def _drop_cut(self, run: dict[str, Any]) -> None:
+        """撤回的内容不再保留。撤回时搁在一边的隔离副本，这时才删。调用者持有锁。"""
+        cut, run["cut"] = run.get("cut"), None
+        aside = cut and cut["run"].get("tree")
+        if aside and aside != run.get("tree"):
+            try:
+                gitops.remove_worktree(Path(cut["run"]["root"]), Path(aside))
+            except (gitops.GitError, OSError):
+                pass
+
+    def retract(self, run_id: str, turn_id: str) -> dict[str, Any]:
+        """撤回这条消息和它后面的全部内容，返回这条消息的原话和附件，好放回输入框。
+        还在跑就先停下。还没应用的改动退回到这条消息之前；已经应用到项目、存成分支的不动。"""
+        asked, deadline = False, time.time() + 40
+        while True:
+            with self._lock:
+                run = self._run(run_id)
+                index = next((i for i, t in enumerate(run["turns"]) if t["id"] == turn_id), None)
+                if index is None:
+                    raise Stop("找不到这条消息，可能已经撤回了")
+                if run["status"] not in LIVE:
+                    return self._cut(run, index)
+                if not asked:
+                    asked = True
+                    self._cancel[run_id].set()
+                    self._decide[run_id].put(("cancel", ""))
+            if time.time() > deadline:
+                raise Stop("这一轮还没停下来，过几秒再撤回")
+            time.sleep(0.1)
+
+    def _cut(self, run: dict[str, Any], index: int) -> dict[str, Any]:
+        removed, kept = run["turns"][index:], run["turns"][:index]
+        first, ids, by = removed[0], {t["id"] for t in removed}, {t["id"]: t for t in kept}
+        seen, tree = first.get("before"), run.get("tree") if run.get("tree") and Path(run["tree"]).is_dir() else None
+        if seen is None and tree:
+            raise Stop("这条消息是旧版本的星枢发的，而且还有没处理的改动。先应用、存为分支或丢弃，再撤回。")
+        self._drop_cut(run)
+        cut = {"at": time.time(), "turns": removed, "run": {k: json.loads(json.dumps(run.get(k))) for k in self._KEPT}, "head": None, "held": {}}
+        hold = lambda turn: cut["held"].setdefault(turn["id"], {k: turn[k] for k in ("changed", "outcome", "patch", "branch")})
+        seen = seen or {}
+        try:
+            if tree:
+                gitops.commit_all(Path(tree), "tribody: 撤回前")  # 万一副本里有没提交的东西，一并留住，恢复时不丢
+                cut["head"] = gitops.head(Path(tree))
+            if tree and seen.get("tree") == tree and not seen.get("head"):
+                raise Stop("不知道隔离副本在这条消息之前是什么样子，没法退回。先应用、存为分支或丢弃，再撤回。")
+            if tree and seen.get("tree") == tree:  # 同一份副本接着改的：退回到这条消息之前
+                gitops.restore(Path(tree), seen["head"])
+                run.update(plan=seen["plan"], builder=seen["builder"], task=seen["task"], changed=seen["changed"], status="ready" if seen["changed"] else "idle")
+                if seen["holder"] in by:
+                    hold(by[seen["holder"]])
+                    by[seen["holder"]]["changed"] = seen["changed"]
+            else:
+                if tree:  # 副本是被撤回的这几轮建的：整份搁到一边，真丢的时候再删
+                    run.update(tree=None, base=None, root=None, plan=None, builder=None, changed=[])
+                done = next((t for t in removed if t["outcome"]), None)
+                if seen.get("tree") and done and seen["holder"] in by:  # 之前没处理的改动，在被撤回的这几轮里已经有了结果：把结果记回留下的那一轮
+                    hold(by[seen["holder"]])
+                    by[seen["holder"]].update(changed=seen["changed"], outcome=done["outcome"], patch=done["patch"], branch=done["branch"])
+                run["status"] = "idle"
+        except gitops.GitError as exc:
+            raise Stop(f"隔离副本没能退回去，对话没有动。\n{exc}") from exc
+        run["turns"] = kept
+        run["sessions"] = {b: s for b, s in run["sessions"].items() if s.get("turn") not in ids}  # 看过这几轮的那几家，会话作废，下次重新读留下的内容
+        if run.get("digest") and run["digest"].get("upto") in ids:
+            run["digest"] = None  # 压缩过的摘要里含着被撤回的内容，下次重新压
+        if "workspace" in seen:
+            run["workspace"] = seen["workspace"]
+        run.update(cut=cut, updated=time.time())
+        self._touch(run)
+        landed = [t for t in removed if t["outcome"] in ("applied", "branched")]
+        return {"text": first["text"], "files": first["files"], "mode": first.get("asked") or first["mode"], "count": len(removed), "landed": len(landed)}
+
+    def restore(self, run_id: str) -> None:
+        """反悔：把刚撤回的内容原样放回去。发过下一条消息就不行了。"""
+        with self._lock:
+            run = self._run(run_id)
+            cut = run.get("cut")
+            if not cut:
+                raise Stop("没有可以恢复的内容")
+            if run["status"] in LIVE:
+                raise Stop("等这一轮结束再恢复")
+            tree = cut["run"].get("tree")
+            if tree and not Path(tree).is_dir():
+                raise Stop("当时的隔离副本已经不在了，恢复不了")
+            try:
+                if tree and cut["head"]:
+                    gitops.restore(Path(tree), cut["head"])
+            except gitops.GitError as exc:
+                raise Stop(f"隔离副本没能恢复，对话没有动。\n{exc}") from exc
+            for turn in run["turns"]:
+                turn.update(cut["held"].get(turn["id"], {}))
+            run["turns"] += cut["turns"]
+            run.update({**cut["run"], "cut": None, "updated": time.time()})
+        self._touch(run)
 
     def _answer_plan(self, run: dict[str, Any], action: str, note: str, shown: str = "") -> None:
         # 立即改状态，防止连点两次把同一个决定提交两遍。
@@ -376,6 +530,41 @@ class Engine:
             self._decide[run_id].put(("go", ""))
         self._touch(run)
 
+    def decide_site(self, run_id: str, choice: str) -> None:
+        """模型要操作一个没允许过的网站，用户点了这次允许、一直允许或不允许。"""
+        with self._lock:
+            run = self._run(run_id)
+            if run["status"] != "waiting_site":
+                raise Stop("现在没有等你决定的网站")
+            if choice not in ("once", "always", "deny"):
+                raise Stop("只能选这次允许、一直允许或不允许")
+            run["status"] = run["turns"][-1]["status"] = "running"
+            self._decide[run_id].put(("site", choice))
+        self._touch(run)
+
+    def _ask_site(self, run: dict[str, Any], turn: dict[str, Any], site: str = "", what: str = "", always: bool = False) -> str:
+        """停下来问用户：让不让碰这个网站（site），或者同不同意接下来这一下（what）。always 表示可以选“以后都允许”。
+        两分钟没答复就当不允许，免得命令行那头一直干等。"""
+        with self._asking:
+            if self._cancel[run["id"]].is_set():
+                return "deny"
+            with self._lock:
+                turn["ask_site"], turn["ask_do"], turn["ask_always"] = site, what, always
+                run["status"] = turn["status"] = "waiting_site"
+            self._touch(run)
+            try:
+                action, choice = self._decide[run["id"]].get(timeout=120)
+            except queue.Empty:
+                action, choice = "site", "deny"
+            if action == "cancel":
+                self._decide[run["id"]].put((action, choice))  # 留给后面等着的人看到
+            with self._lock:
+                turn["ask_site"] = turn["ask_do"] = ""
+                if run["status"] == "waiting_site":
+                    run["status"] = turn["status"] = "running"
+            self._touch(run)
+            return choice if action == "site" else "deny"
+
     # —— 省额 ——
     def _spread(self, chain: list[str], keep: int = 0) -> list[str]:
         """额度多的排前面，同一档保持原来的顺序；前 keep 个是用户点名的，不动。"""
@@ -385,7 +574,7 @@ class Engine:
         """这一步要不要用省的型号：额度偏低时的小活，或者整个任务就很简单。"""
         if strong or (turn["options"]["chosen"] and name == turn["options"]["body"]):
             return False  # 用户点名的那家，用户选什么就是什么
-        light = turn["light"] and role in ("answer", "scout", "plan", "build")  # 审查始终用强的
+        light = turn["light"] and role in ("answer", "scout", "plan", "build", "host")  # 审查始终用强的
         return light or (role in SMALL and self.gov.level(name) > 0)
 
     def _saving(self, run: dict[str, Any], done: list[str]) -> None:
@@ -432,8 +621,11 @@ class Engine:
         turn["patch"], turn["outcome"] = f"{run['id']}-{turn['id']}.patch", outcome
         (folder / turn["patch"]).write_bytes(patch)
         run.update(status="idle", changed=[], plan=None, builder=None, updated=time.time())
+        self._drop_cut(run)  # 改动有了结果，副本要删了，之前撤回的内容也就恢复不了了
         self._cleanup(run)
         self._touch(run)
+        if run["workspace"] and self.config.get()["workflow"]["memory"]:  # 改动最后落没落地，是确实发生的事，直接记
+            self.notes.add_line(run["workspace"], f"用户把这次改动{OUTCOMES[outcome][1:]}：{turn['text'].splitlines()[0][:60]}")
 
     def apply(self, run_id: str) -> None:
         with self._lock:
@@ -451,6 +643,8 @@ class Engine:
             run, turn = self._pending(run_id)
             tree = Path(run["tree"])
             turn["branch"] = f"tribody/{run['id']}-{turn['id']}"
+            if run.get("shadow"):
+                raise Stop("这个文件夹没有自己的 git 仓库，没有分支可存。可以应用到项目，或者丢弃。")
             gitops.make_branch(Path(run["root"]), turn["branch"], gitops.head(tree))
             self._resolve(run, turn, "branched", gitops.diff_bytes(tree, run["base"]))
             return turn["branch"]
@@ -493,7 +687,7 @@ class Engine:
                 raise Stop("等这一轮结束再派生")
             now = time.time()
             run.update(id=time.strftime("%m%d-") + uuid.uuid4().hex[:6], title=run["title"][:74] + "（派生）", parent=run_id, pinned=False,
-                       created=now, updated=now, status="idle", queue=[], sessions={}, plan=None, changed=[], builder=None, base=None, root=None, tree=None)
+                       created=now, updated=now, status="idle", queue=[], sessions={}, plan=None, changed=[], builder=None, base=None, root=None, tree=None, cut=None)
             for turn in run["turns"]:
                 if turn["changed"] and not turn["outcome"]:
                     turn["changed"] = []
@@ -508,8 +702,10 @@ class Engine:
                 raise Stop("先停止这一轮，再删除对话")
             if run["status"] == "ready":
                 raise Stop("还有没处理的改动。先应用、存为分支或丢弃，再删除对话")
+            self._drop_cut(run)
             del self._runs[run_id]
             self.store.delete_run(run_id)
+            shutil.rmtree(self.data / "archive" / run_id, ignore_errors=True)
         self.store.bump()
 
     def save_upload(self, name: str, content: bytes) -> dict[str, Any]:
@@ -520,21 +716,77 @@ class Engine:
             try:
                 gitops.remove_worktree(Path(run["root"]), Path(run["tree"]))
             except (gitops.GitError, OSError) as exc:
-                run["turns"][-1]["notes"].append(f"隔离副本没能删除，可手动清理 {run['tree']}：{exc}")
+                if run["turns"]:
+                    run["turns"][-1]["notes"].append(f"隔离副本没能删除，可手动清理 {run['tree']}：{exc}")
             run["tree"] = None
 
     # —— 上下文 ——
     @staticmethod
-    def _history(turns: list[dict[str, Any]]) -> str:
-        parts = []
-        for turn in turns:
-            text = f"用户：{turn['prompt'][:3000]}"
-            files = "，".join(f["path"] for f in turn["files"])
-            text += f"\n（附件：{files}）" if files else ""
-            text += f"\n助手（{LABELS.get(turn['lead'], '星枢')}）：{turn['result'][:4000] or turn['error'] or '（这一轮没有结果）'}"
-            text += f"\n（改动{OUTCOMES[turn['outcome']]}）" if turn["outcome"] else ""
-            parts.append(text)
-        return "\n\n".join(parts)[-16000:]
+    def _said(turn: dict[str, Any]) -> str:
+        """一轮对话的原文，不截断。"""
+        text = f"用户：{turn['prompt']}"
+        files = "，".join(f["path"] for f in turn["files"])
+        text += f"\n（附件：{files}）" if files else ""
+        text += f"\n助手（{LABELS.get(turn['lead'], '星枢')}）：{turn['result'] or turn['error'] or '（这一轮没有结果）'}"
+        if turn["outcome"]:
+            text += f"\n（改动{OUTCOMES[turn['outcome']]}）"
+        elif turn["changed"]:
+            text += "\n（改动写在隔离副本里，等用户决定要不要应用）"
+        return text
+
+    @staticmethod
+    def _digest_text(digest: dict[str, Any]) -> str:
+        where = f"\n（这 {digest['turns']} 轮的完整原文在 {digest['file']}，需要细节时请打开查看。）" if Path(digest["file"]).is_file() else ""
+        return (f"（这段对话很长，最早的 {digest['turns']} 轮已经压缩成下面的摘要。）\n用户最初的要求（原文）：\n{digest['first']}\n\n"
+                f"之后的经过（摘要）：\n{digest['text']}{where}")
+
+    def _history(self, run: dict[str, Any], turns: list[dict[str, Any]]) -> str:
+        """这几轮的原文。其中已经压缩过的部分换成摘要。"""
+        digest, parts = run.get("digest"), []
+        if digest:
+            at = next((i for i, t in enumerate(turns) if t["id"] == digest["upto"]), None)
+            if at is not None:
+                turns, parts = turns[at + 1:], [self._digest_text(digest)]
+        return "\n\n".join([*parts, *map(self._said, turns)])
+
+    def _room(self) -> int:
+        """对话最多攒到多少 token 就压缩：用户设的阈值，但不超过已知上下文最小的那家的六成，得给它读文件留地方。"""
+        cfg = self.config.get()
+        known = [b["context_tokens"] * 6 // 10 for b in cfg["bodies"].values() if b["enabled"] and b.get("context_tokens")]
+        return min([cfg["workflow"]["compact_tokens"], *known])
+
+    def _compact(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
+        """对话太长时，把较早的几轮写成摘要。最初的要求和最近几轮保留原文，被压缩的原文另存成文件。"""
+        past, room, digest = run["turns"][:-1], self._room(), run.get("digest")
+        if len(past) < 3 or estimate(self._history(run, past)) <= room:
+            return
+        keep, used = 1, estimate(self._said(past[-1]))  # 最近几轮留原文，最多占四分之一
+        while keep < len(past) - 1 and used + estimate(self._said(past[-keep - 1])) <= room // 4:
+            keep, used = keep + 1, used + estimate(self._said(past[-keep - 1]))
+        old = past[:-keep]
+        done = next((i + 1 for i, t in enumerate(old) if digest and t["id"] == digest["upto"]), 0)
+        fresh = old[done:]
+        if not fresh:
+            return  # 能压的都压过了，剩下的就是最近这几轮本身太长
+        step = self._step(run, "compact", "压缩对话")
+        file = self.data / "archive" / run["id"] / "较早的对话.md"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with file.open("a", encoding="utf-8") as out:
+            out.write("\n\n".join(map(self._said, fresh)) + "\n\n")
+        source = "\n\n".join([*([f"（更早的内容已经压缩过，摘要如下）\n{digest['text']}"] if digest else []), *map(self._said, fresh)])
+        empty = self.data / "scratch" / "route"
+        empty.mkdir(parents=True, exist_ok=True)
+        res = self._ask(run, step, "compact", self._spread(self.config.get()["roles"]["synth"]), prompts.compact(source), empty)
+        text = res.text.strip() if res else ""
+        how = "model" if len(text) > 20 else "plain"
+        if how == "plain":  # 没人能写摘要，就只留每一轮的开头，总比丢掉强
+            heads = [f"用户：{t['prompt'][:300]}\n助手（{LABELS.get(t['lead'], '星枢')}）：{(t['result'] or t['error'])[:600]}" for t in fresh]
+            text = "\n\n".join([*([digest["text"]] if digest else []), *heads])[-40000:]
+        with self._lock:
+            run["digest"] = {"upto": old[-1]["id"], "first": digest["first"] if digest else past[0]["prompt"][:20000], "text": text[:60000],
+                             "file": str(file), "turns": len(old), "how": how}
+        self._end(run, step, "done", f"对话太长了，把最早的 {len(old)} 轮压缩成了摘要" + ("" if how == "model" else "（没有人能写摘要，只留了每一轮的开头）")
+                  + f"。你最初的要求和最近 {keep} 轮保留原文，完整原文存在 {file}。")
 
     def _memory(self, run: dict[str, Any], cwd: Path, body: str) -> tuple[str | None, str]:
         """能续上这家自己的会话就续，并补上它没看到的几轮；不能就把全文带上。"""
@@ -544,14 +796,51 @@ class Engine:
                 return own["id"], ""
             seen = next((i for i, t in enumerate(past) if t["id"] == own["turn"]), None)
             if seen is not None:
-                return own["id"], self._history(past[seen + 1:])
-        return None, self._history(past)
+                return own["id"], self._history(run, past[seen + 1:])
+        return None, self._history(run, past)
+
+    # —— 项目笔记 ——
+    def _note_later(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
+        """一轮做完后，在后台更新这个项目的笔记，不让用户等。闲聊和很短的问答不记。"""
+        if not run["workspace"] or not self.config.get()["workflow"]["memory"]:
+            return
+        if turn["status"] != "done" or turn["mode"] == "open" or not turn["result"]:
+            return
+        if turn["mode"] == "solo" and len(turn["result"]) < 600:
+            return
+        threading.Thread(target=self._note, args=(run["id"], run["workspace"], self._said(turn)[:30000]), daemon=True).start()
+
+    def _note(self, run_id: str, workspace: str, said: str) -> None:
+        with self._noting:
+            try:
+                cfg = self.config.get()
+                empty = self.data / "scratch" / "route"
+                empty.mkdir(parents=True, exist_ok=True)
+                prompt = prompts.note(self.notes.read(workspace), said)
+                for name in self._spread([b for b in cfg["roles"]["answer"] if b != cfg["workflow"]["advisor"]]):
+                    if self._quit.is_set() or self.gov.blocked(name) or self.gov.level(name) >= 2:
+                        continue  # 快到底的那家不为笔记花额度
+                    models.thrift(cfg, name)
+                    self.gov.begin(name)
+                    res = Result(False, status="error", error="未完成")
+                    try:
+                        res = make(name, cfg).run(prompt, empty, write=False, cancel=self._quit, progress=lambda *_: None,
+                                                  total_timeout=300, scratch=self.data / "tmp")
+                    finally:
+                        self.gov.end(name, "note", run_id, res)
+                    if res.ok and 20 <= len(res.text.strip()) <= 8000:
+                        self.notes.write(workspace, res.text)
+                        self.store.bump()
+                        return
+            except Exception:  # 线程边界：笔记没记成不该影响任何别的事
+                traceback.print_exc()
 
     # —— 派活 ——
     def _ask(self, run: dict[str, Any], step: dict[str, Any], role: str, chain: list[str], prompt: str, cwd: Path, *,
              write: bool = False, schema: dict | None = None, resume: bool = False,
-             shots: list[dict[str, str]] | None = None, quick: bool = False, strong: bool = False) -> Result | None:
-        """按顺序找人；一个失败就记下原因换下一个。全都不行时返回 None。"""
+             shots: list[dict[str, str]] | None = None, quick: bool = False, strong: bool = False, browser: bool | str = False, mine: bool = False) -> Result | None:
+        """按顺序找人；一个失败就记下原因换下一个。全都不行时返回 None。
+        browser：给不给内置浏览器，怎么给。mine：给它自己的一页（几家同时看网页时用），否则用的是用户正在看的那一页。"""
         turn, cancel = run["turns"][-1], self._cancel[run["id"]]
         cfg = self._config(turn["options"])
         base = gitops.head(cwd) if write else None
@@ -567,6 +856,8 @@ class Engine:
             self._touch(run)
 
             def progress(kind: str, text: str) -> None:
+                if kind == "tool" and ("xs_browser" in text or "xs_plugins" in text or text == "call_mcp_tool"):
+                    return  # 操作浏览器的每一步，后台自己会记一行看得懂的，命令行报的原始名字就不重复了
                 with self._lock:
                     log = step["log"]
                     if kind == "text" and log and log[-1][0] == "text" and name == "gemini":
@@ -580,6 +871,8 @@ class Engine:
             if resume:
                 session, history = self._memory(run, cwd, name)
                 text = prompts.with_history(prompt, history)
+            if role in NOTED and session is None and run["workspace"] and cfg["workflow"]["memory"]:
+                text = prompts.with_notes(text, self.notes.read(run["workspace"]))
             if quick:
                 models.quick(cfg, name)
             elif self._cheap(turn, role, name, strong):
@@ -587,13 +880,27 @@ class Engine:
             body: Body = make(name, cfg)
             files = [Path(f["path"]) for t in run["turns"] for f in t["files"]] + [Path(s["path"]) for s in shots or []]
             body.folders = list(dict.fromkeys(p.parent for p in files if p.is_file()))
+            if run.get("digest") and Path(run["digest"]["file"]).is_file():
+                body.folders.append(Path(run["digest"]["file"]).parent)
             body.images = [Path(s["path"]) for s in shots] if shots else [Path(f["path"]) for f in turn["files"] if f["image"]]
+            if browser in ("local", "local!"):  # 只许碰本机的预览页，别的网站和收不回来的操作一律不行
+                # local：审查、流程里写完自己看一眼，不是用户让它去看的，用户没在看这个对话就不抢界面。local!：用户点名让它看的，照常把界面切过去。
+                body.browser = self.browser.open(run["id"], lambda line: progress("tool", line), lambda site: "deny", lambda what: "deny", soft=browser == "local", page=name if mine else "")
+            elif browser:  # 口令只在这一步里有效，做完就作废
+                body.browser = self.browser.open(run["id"], lambda line: progress("tool", line), lambda site: self._ask_site(run, turn, site),
+                                                 lambda what: self._ask_site(run, turn, what=what), page=name if mine else "")
+            mine = self.plugins.wanted(role)
+            if mine:  # 用户装的插件：每次调用都记进步骤里；会改东西的工具先问用户
+                body.plugins = self.plugins.open(mine, lambda line: progress("tool", line), lambda what: self._ask_site(run, turn, what=what, always=True), run.setdefault("tools_ok", []))
+            self._tools_out = self._tools_out or bool(body.servers())
             self.gov.begin(name)
             res = Result(False, status="error", error="未完成")
             try:
                 res = body.run(text, cwd, write=write, light=role == "scout", session=session, schema=schema, cancel=cancel,
                                progress=progress, total_timeout=cfg["workflow"]["step_timeout_s"], scratch=self.data / "tmp")
             finally:
+                self.browser.close(body.browser)
+                self.plugins.close(body.plugins)
                 self.gov.end(name, role, run["id"], res)
             if res.status == "cancelled":
                 raise Cancelled
@@ -626,13 +933,215 @@ class Engine:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def _live(self, run: dict[str, Any], changed: list[str] | None = None) -> str:
+        """这一步可以去内置浏览器里实际打开的地址；不该开就返回空。
+        不给 changed：写代码的人用，项目里已经有网页时给预览服务的根地址。给了 changed：审查的人用，给这次改动该看的那一页。"""
+        if not self.site or not self.config.get()["workflow"]["live_check"]:
+            return ""
+        try:
+            return self.site(run["id"], changed) or ""
+        except (OSError, KeyError, ValueError, Stop):
+            return ""
+
     # —— 自动判断 ——
     @staticmethod
     def _open(turn: dict[str, Any], target: str) -> None:
         """真正打开由界面来做，这里只记下要打开什么。"""
         turn.update(mode="open", open=target, result=f"已在右侧打开 {target}")
 
+    def _task(self, turn: dict[str, Any]) -> str:
+        """交给各家的任务。用户直接点的做法，就是他的原话；主持人交出去的，正文是主持人写的任务说明，原话附在后面只供核对。"""
+        return prompts.handed(turn.get("brief") or "", turn["prompt"], turn["files"])
+
+    @staticmethod
+    def _spoke(run: dict[str, Any]) -> tuple[list[str], dict[str, Any] | None]:
+        """上一轮（最近做完的那一轮）是谁回答的，连同那一轮。主持人自己答的不算：接着对它说，本来就是它来接。"""
+        for prev in reversed(run["turns"][:-1]):
+            if prev["status"] != "done":
+                continue  # 被停掉的、出错的那几轮跳过
+            if prev["mode"] == "council":
+                return [b for b in prev["sources"].values() if b in LABELS], prev
+            if prev.get("direct") and prev.get("lead") in LABELS:
+                return [prev["lead"]], prev
+            answered = [s["body"] for s in prev["steps"] if s["role"] == "answer" and s["status"] == "done" and s["body"] in LABELS]
+            hosted = [s["body"] for s in prev["steps"] if s["role"] == "host"]
+            return (answered[-1:] if answered and answered[-1] not in hosted else []), prev  # 主持人点名交给一家答的，也算那一家
+        return [], None
+
+    def _precheck(self, run: dict[str, Any], turn: dict[str, Any]) -> tuple[bool, list[str]]:
+        """用户没写 @ 时，让 DeepSeek 先看一眼，返回（简单不简单，这句话是接着对谁说的）。
+        简单的话主持人用轻量型号；是接着对上一轮回答的那一家或那几家说的，就替用户补上 @，按点名的规则走。
+        只在选了 DeepSeek 而且它能用时才问；判不出来就当作不简单、也不是接着说，交给主持人。"""
+        flow = self.config.get()["workflow"]
+        if flow["router"] != "deepseek" or turn["options"]["chosen"] or not self.deepseek.ready():
+            return False, []
+        spoke, prev = self._spoke(run)
+        if not spoke and not flow["auto_light"]:
+            return False, []
+        step = self._step(run, "route", "预检")
+        # 判断“是不是接着说”要看上一轮说了什么：只带那一轮的开头，去掉代码和本机路径
+        before = (clean(prev["text"])[:300], clean(prev["result"])[:300]) if spoke else ("", "")
+        got = self.deepseek.ask(prompts.precheck(turn["text"], [f["name"] for f in turn["files"]], [LABELS[b] for b in spoke], *before), sized=True)
+        self.store.add_call("deepseek", "route", run["id"], got.status, got.seconds, got.tokens_in, got.tokens_out)
+        if self._cancel[run["id"]].is_set():
+            raise Cancelled
+        to = [b for b in (got.data or {}).get("to", []) if b in spoke]
+        if got.data:
+            step["body"] = "deepseek"
+        self._end(run, step, "done" if got.data else "skipped", (got.data or {}).get("reason") or f"没判断成（{got.error}），按正常难度处理", {**got.data, "to": to} if got.data else None)
+        return bool(got.data) and got.data["size"] == "light" and flow["auto_light"], to
+
+    def _host(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
+        """主持人：一个模型带着完整对话，自己决定怎么办——自己答，或者在回答最后写一行指令，把事情交给别的做法。
+        它只能读，要改文件只能交给协作开发。它的决定连同理由都记在这一步里，界面上看得见。一轮只交接一次。"""
+        flow = self.config.get()
+        advisor = flow["workflow"]["advisor"]
+        hosts = [turn["options"]["body"]] if turn["options"]["chosen"] else self._spread([b for b in flow["roles"]["host"] if b != advisor])
+        called, light, guessed = prompts.mentions(turn["text"]), False, False  # 用户在话里 @ 了谁：按他点的人来，不经过主持人的决定
+        if not called:  # 没写 @：DeepSeek 看一眼这句话是不是接着对上一轮回答的那几家说的，是就替用户补上 @
+            light, called = self._precheck(run, turn)
+            guessed = bool(called)
+        if len(called) >= 2:  # 点了两家以上：它们各自独立回答，主持人只负责综合
+            # 点了几家，要的就是这几家各自的话，不综合，也没有主持人的事。DeepSeek 替你补的 @ 和你自己写的 @ 一样对待。
+            if not guessed:  # 是 DeepSeek 补的 @ 的话，预检那一步已经写明了
+                self._end(run, self._step(run, "route", "点名"), "done", f"按你点的人来：{'、'.join(LABELS[b] for b in called)} 各自回答，不另外综合。", {"seats": called})
+            turn["mode"], turn["each"] = "council", True
+            self._touch(run)
+            return self._council(run, turn, hosts, called, True)
+        own = "\n\n".join(f"（{s['title']}）{s['text'][:6000]}" for t in run["turns"][:-1] for s in t["steps"]
+                          if called and s.get("body") == called[0] and s["role"] in ("answer", "synth", "host", "build", "review", "browse") and s.get("text"))[-20000:]
+        if called and run["workspace"]:  # 单独点了一家，而且有项目：它直接来，问就答，要做就做，不经过主持人
+            return self._direct(run, turn, called[0], own)
+        chain = called or hosts  # 点了一家但还没有项目文件夹：先由它只读地接这句话；要做新东西时建好文件夹再让它直接做
+        turn["direct"] = bool(called)
+        turn["light"] = False if called else light
+        pages = preview.pages(self._cwd(run)) if run["workspace"] else []
+        me = next((b for b in chain if not self.gov.blocked(b)), None)
+        rest = [b for b in LABELS if b not in (me, advisor) and not self.gov.blocked(b)]
+        seats = rest if len(rest) >= 2 or not me else [*rest, me]  # 别家凑不够两方（比如顾问策略下），主持人自己补一席
+        step = self._step(run, "host", "回答" if called else "主持")
+        prompt = prompts.host(prompts.with_files(turn["prompt"], turn["files"]), bool(run["workspace"]), pages, bool(run["tree"]), [(LABELS[b], prompts.FORTE[b]) for b in rest],
+                              [LABELS[b] for b in seats], bool(called), own)
+        res = self._ask(run, step, "host", chain, prompt, self._cwd(run), resume=True)
+        self._guard_tree(run)
+        if not res:
+            raise Stop(("被点名的这一家现在用不了。" if called else "没有人能来主持。") + self._why(step))
+        said, order = prompts.handoff(res.text)
+        if order and order["do"] == "open":  # 只认网址和项目里现成的网页；别的当它是自己答了
+            target = (order["task"].split() or [""])[0]
+            order = {**order, "task": target} if re.match(r"https?://", target) or target in pages else None
+        if order and order["do"] == "delegate" and order["who"] == step["body"]:  # 点了它自己：就是它自己答
+            order = None
+        self._end(run, step, "done", said if order else res.text, {"do": "answer"} if not order else {k: order[k] for k in ("do", "who", "seats", "task", "simple")})
+        turn["lead"] = step["body"]
+        if not order:
+            turn.update(mode="solo", result=res.text)
+            return
+        do = order["do"]
+        if do == "open":
+            return self._open(turn, order["task"])
+        turn["brief"] = order["task"]
+        if do == "delegate":  # 点名交给更合适的一家；那家不在就按顺序换人
+            turn["mode"] = "solo"
+            self._touch(run)
+            step = self._step(run, "answer", "回答")
+            keep = [order["who"]] if order["who"] in LABELS and order["who"] != advisor else []
+            res = self._ask(run, step, "answer", [*keep, *chain], prompts.answer(self._task(turn), bool(run["workspace"])), self._cwd(run), resume=True)
+            self._guard_tree(run)
+            if not res:
+                raise Stop("没能得到回答。" + self._why(step))
+            self._end(run, step, "done", res.text)
+            turn.update(result=res.text, lead=step["body"])
+            return
+        if do == "browse":
+            if not flow["browser"]["control"]:
+                turn["need"] = "browser"
+                raise Stop("这件事要我在右侧的浏览器里替你动手，这个功能现在是关着的。打开以后，每碰一个新网站我都会先问你；收不回来的操作点之前也会先问；密码、付款这类不代做。")
+            turn["mode"] = "browse"
+            self._touch(run)
+            return self._browse(run, turn, called[0] if called else None)
+        if do == "council":
+            turn["mode"], turn["light"] = "council", False  # 会审是特意要几家认真看，不降级
+            self._touch(run)
+            picked = [b for b in order["seats"] if b not in (advisor, step["body"]) and not self.gov.blocked(b)]
+            return self._council(run, turn, [step["body"], *chain], picked if len(picked) >= 2 else None)
+        if not run["workspace"]:  # 协作开发要有地方放文件：新东西就照主持人起的名字建一个，否则问用户
+            named = re.match(r"\s*项目名\s*[:：]\s*(.+)", turn["brief"])
+            if named:
+                self._new_project(run, turn, named[1].strip())
+                turn["brief"] = turn["brief"][named.end():].strip()
+            if not run["workspace"]:
+                turn["need"] = "folder"
+                raise Stop("要改哪个项目？选好文件夹我就接着做。")
+        if called:  # 用户点名的那一家说要动手：文件夹有了，就由它自己直接做
+            return self._direct(run, turn, called[0], own)
+        turn["mode"], turn["light"] = "build", bool(order["simple"]) and flow["workflow"]["auto_light"]
+        self._touch(run)
+        self._build(run, turn)
+        self._wrap(run, turn, chain)
+
+    def _direct(self, run: dict[str, Any], turn: dict[str, Any], name: str, own: str = "") -> None:
+        """用户单独点了一家：这句话归它，不经过主持人，也不走出方案、审查那一套——这是用户点名时自己选的。
+        它带着写权限在隔离副本里干：只是问它，它就只回答；要它做，它直接改，改完出改动卡片，用户点了应用才写进项目。"""
+        fresh = not run["tree"]
+        if fresh:
+            root = gitops.adopt(Path(run["workspace"]))
+            base, tree = gitops.snapshot(root), self.data / "worktrees" / f"{run['id']}-{turn['id']}"
+            run.update(root=str(root), base=base, task=self._task(turn), plan=None, changed=[], builder=None, shadow=bool(gitops.shadow_of(root)))
+            gitops.add_worktree(root, tree, base)
+            run["tree"] = str(tree)
+        turn["direct"], turn["light"] = True, False
+        cwd, tree = self._cwd(run), Path(run["tree"])
+        self._gate(run, turn, [name])
+        step, site, roam = self._step(run, "build", "直接做"), self._live(run), self.config.get()["browser"]["control"]
+        res = self._ask(run, step, "build", [name], prompts.direct(self._task(turn), own, not fresh, site, roam), cwd, write=True, resume=True,
+                        browser=True if roam else "local!" if site else False)
+        if not res:
+            raise Stop("被点名的这一家现在用不了。" + self._why(step))
+        wrote = gitops.commit_all(tree, f"tribody: {LABELS[name]} 直接做")
+        with self._lock:
+            turn["lead"] = name
+            if not wrote:  # 它只是回答了，这一步不算动手
+                step.update(role="host", title="回答")
+            else:
+                run["builder"] = name
+                for old in run["turns"][:-1]:  # 同一份副本接着改，只在最新一轮显示改动
+                    if not old["outcome"]:
+                        old["changed"] = []
+                run["changed"] = turn["changed"] = gitops.diff_files(tree, run["base"])
+        if not wrote:
+            self._end(run, step, "done", res.text, {"do": "answer"})
+            turn.update(mode="solo", result=res.text)
+            return
+        self._end(run, step, "done", res.text)
+        turn["mode"] = "build"
+        self._touch(run)
+        checks = self._run_checks(run, turn)
+        turn["verdict"] = "direct"
+        failed = f"\n\n检查命令没通过（{checks['why']}）。" if checks is not None and not checks["ok"] else ""
+        turn["result"] = f"{res.text}{failed}\n\n（{VERDICTS['direct']}）"
+
+    def _wrap(self, run: dict[str, Any], turn: dict[str, Any], chain: list[str]) -> None:
+        """协作开发做完，交回主持人向用户交代。没交代成不要紧，主笔的回复和改动都还在。"""
+        done = [s for s in turn["steps"] if s["role"] == "build" and s["status"] == "done"]
+        if turn["verdict"] == "empty" or not done:
+            return
+        issues = [f"{LABELS.get(f.get('by'), '审查')}：{f.get('issue', '')}" for f in turn["open"] or [] if isinstance(f, dict)]
+        step = self._step(run, "host", "交代")
+        try:
+            res = self._ask(run, step, "host", chain, prompts.wrapup(done[-1]["text"], [f["file"] for f in run["changed"]], VERDICTS[turn["verdict"]], issues), self._cwd(run), quick=True)
+            self._guard_tree(run)
+        except Cancelled:  # 活已经干完了，这时候喊停只是不要这段交代
+            return self._end(run, step, "cancelled")
+        if not res:
+            return self._end(run, step, "skipped", "这次没交代成，主笔的回复在上面。")
+        text = prompts.handoff(res.text)[0]
+        self._end(run, step, "done", text, {"do": "answer"})
+        turn["result"] = f"{text}\n\n（{VERDICTS[turn['verdict']]}）"
+
     def _auto(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
+        if self.config.get()["workflow"]["flow"] == "host":
+            return self._host(run, turn)
         pages = preview.pages(self._cwd(run)) if run["workspace"] else []
         step = self._step(run, "route", "判断")
         choice = self._deepseek(run, turn, step, pages)
@@ -640,8 +1149,8 @@ class Engine:
             return self._follow(run, turn, step, choice, pages)
         empty = self.data / "scratch" / "route"  # 空文件夹，免得它顺手去翻项目
         empty.mkdir(parents=True, exist_ok=True)
-        prompt = prompts.route(turn["prompt"], run["workspace"], pages, bool(run["tree"]), self._history(run["turns"][:-1])[-3000:],
-                               [f["name"] for f in turn["files"]])
+        prompt = prompts.route(turn["prompt"], run["workspace"], pages, bool(run["tree"]), self._history(run, run["turns"][:-1])[-3000:],
+                               [f["name"] for f in turn["files"]], True)
         res = self._ask(run, step, "route", self._spread(self.config.get()["roles"]["route"]), prompt, empty, schema=prompts.ROUTE_SCHEMA, quick=True)
         return self._follow(run, turn, step, res.data if res else None, pages)
 
@@ -652,7 +1161,7 @@ class Engine:
         # 只带最近两轮的开头，去掉代码和本机路径，也不说项目在哪。
         past = "\n".join(f"用户：{clean(t['text'])[:300]}\n助手：{clean(t['result'])[:200]}" for t in run["turns"][-3:-1])
         got = self.deepseek.ask(prompts.route(turn["text"], "已选好" if run["workspace"] else "", pages, bool(run["tree"]), past,
-                                              [f["name"] for f in turn["files"]]))
+                                              [f["name"] for f in turn["files"]], True))
         self.store.add_call("deepseek", "route", run["id"], got.status, got.seconds, got.tokens_in, got.tokens_out)
         if self._cancel[run["id"]].is_set():
             raise Cancelled
@@ -674,18 +1183,18 @@ class Engine:
             if not run["workspace"]:
                 turn["need"] = "folder"
                 raise Stop("要改哪个项目？选好文件夹我就接着做。")
-            if not gitops.repo_root(Path(run["workspace"])):
-                turn["need"] = "git"
-                raise Stop("这个文件夹还不是 git 仓库。改代码要靠 git 隔离和还原，初始化只会新建一个 .git 文件夹，不会动你的文件。")
-        if action not in ("build", "council") and not turn["options"]["chosen"] and choice.get("who") in LABELS:
+        if action == "browse" and not self.config.get()["browser"]["control"]:
+            turn["need"] = "browser"  # 没开就问用户要不要打开，别让模型白白回答一句“我做不了”
+            raise Stop("这件事要我在右侧的浏览器里替你动手，这个功能现在是关着的。打开以后，每碰一个新网站我都会先问你；收不回来的操作点之前也会先问；密码、付款这类不代做。")
+        if action not in ("build", "council", "browse") and not turn["options"]["chosen"] and choice.get("who") in LABELS:
             flow = self.config.get()
             # 顾问不接日常问题，本该给它的交给中枢。
             turn["options"]["body"] = flow["roles"]["answer"][0] if choice["who"] == flow["workflow"]["advisor"] else choice["who"]
-        turn["mode"] = action if action in ("build", "council") else "solo"
+        turn["mode"] = action if action in ("build", "council", "browse") else "solo"
         # 会审是特意要几家认真讨论，不降级。
         turn["light"] = choice.get("size") == "light" and action != "council" and self.config.get()["workflow"]["auto_light"]
         self._touch(run)
-        return {"build": self._build, "council": self._council, "solo": self._solo}[turn["mode"]](run, turn)
+        return {"build": self._build, "council": self._council, "solo": self._solo, "browse": self._browse}[turn["mode"]](run, turn)
 
     def _new_project(self, run: dict[str, Any], turn: dict[str, Any], name: str) -> None:
         """从零做新东西时自动建一个项目文件夹。"""
@@ -701,7 +1210,7 @@ class Engine:
 
     # —— 协作开发 ——
     def _build(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
-        task = prompts.with_files(turn["prompt"], turn["files"])
+        task = self._task(turn)
         if run["tree"]:  # 上次的改动还没处理，接着改
             reply = self._fix(run, turn, "", task)
         else:
@@ -710,13 +1219,13 @@ class Engine:
         turn["result"] = f"{reply}\n\n（{VERDICTS[turn['verdict']]}）"
 
     def _first_build(self, run: dict[str, Any], turn: dict[str, Any], task: str) -> str:
-        root = gitops.repo_root(Path(run["workspace"]))
+        root = gitops.adopt(Path(run["workspace"]))  # 不是 git 仓库也行，星枢自己替它保管版本记录
         base, tree = gitops.snapshot(root), self.data / "worktrees" / f"{run['id']}-{turn['id']}"
-        run.update(root=str(root), base=base, task=task, plan=None, changed=[], builder=None)
+        run.update(root=str(root), base=base, task=task, plan=None, changed=[], builder=None, shadow=bool(gitops.shadow_of(root)))
         gitops.add_worktree(root, tree, base)
         run["tree"] = str(tree)
         cwd, opts, roles = self._cwd(run), turn["options"], self.config.get()["roles"]
-        history = self._history(run["turns"][:-1])
+        history = self._history(run, run["turns"][:-1])
         lead = [opts["body"]] if opts["chosen"] else []  # 用户点名的排最前，否则按角色顺序
 
         keep, cut = len(lead), []
@@ -773,9 +1282,9 @@ class Engine:
 
         chain = self._spread([*lead, *roles["build"]], keep)
         self._gate(run, turn, chain)
-        step = self._step(run, "build", "动手")
-        prompt = prompts.with_history(prompts.build(task, run["plan"], notes, opts["check"]), history)
-        res = self._ask(run, step, "build", chain, prompt, cwd, write=True)
+        step, site = self._step(run, "build", "动手"), self._live(run)
+        prompt = prompts.with_history(prompts.build(task, run["plan"], notes, opts["check"], site), history)
+        res = self._ask(run, step, "build", chain, prompt, cwd, write=True, browser="local" if site else False)
         if not res:
             raise Stop("没有可用的主笔。" + self._why(step))
         self._commit(run, turn, step, res)
@@ -817,8 +1326,9 @@ class Engine:
     def _fix(self, run: dict[str, Any], turn: dict[str, Any], problems: str, feedback: str = "") -> str:
         chain = [*([run["builder"]] if run["builder"] else []), *self.config.get()["roles"]["build"]]
         self._gate(run, turn, chain)
-        step = self._step(run, "build", "返工" if problems else "继续改")
-        res = self._ask(run, step, "build", chain, prompts.fix(run["task"], run["plan"], problems, feedback), self._cwd(run), write=True, resume=True, strong=bool(problems))
+        step, site = self._step(run, "build", "返工" if problems else "继续改"), self._live(run)
+        res = self._ask(run, step, "build", chain, prompts.fix(run["task"], run["plan"], problems, feedback, site), self._cwd(run), write=True, resume=True, strong=bool(problems),
+                        browser="local" if site else False)
         if not res:
             raise Stop("没有可用的主笔来返工。" + self._why(step))
         self._commit(run, turn, step, res)
@@ -926,6 +1436,7 @@ class Engine:
             self._saving(run, [f"{'、'.join(LABELS[b] for b in rest)} 额度偏低，这次由 {'、'.join(LABELS[b] for b in fit)} 审查。"])
             panel = fit
         viewer = "gemini" if "gemini" in panel else next(iter(panel), "")  # 看图的那一席
+        live = self._live(run, [f["file"] for f in run["changed"]])
         others = sorted((b for b in cfg["roles"]["review"] if b not in panel), key=lambda b: b == writer)
 
         def one(seat: str) -> dict[str, Any] | None:
@@ -934,9 +1445,10 @@ class Engine:
             name = f"最后审查 · {title.removesuffix('审查')}" if final else title + (f"（第 {attempt + 1} 轮）" if attempt else "")
             step = self._step(run, "review", name)
             seen = shots if seat == viewer else None
+            page = live  # 每一席各开各的一页，都可以实际操作
             chain = [*others, seat] if seat == writer else [seat, *others]
-            res = self._ask(run, step, "review", chain, prompts.review(task, run["plan"], diff, result, history, focus, final, seen),
-                            self._cwd(run), schema=prompts.REVIEW_SCHEMA, shots=seen)
+            res = self._ask(run, step, "review", chain, prompts.review(task, run["plan"], diff, result, history, focus, final, seen, page),
+                            self._cwd(run), schema=prompts.REVIEW_SCHEMA, shots=seen, browser="local" if page else False, mine=True)
             if not res:
                 self._end(run, step, "skipped", "这一席没有人能审。")
                 return None
@@ -954,21 +1466,42 @@ class Engine:
         if run["tree"]:
             gitops.restore(Path(run["tree"]), gitops.head(Path(run["tree"])))
 
-    def _council(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
-        cwd, question = self._cwd(run), prompts.with_files(turn["prompt"], turn["files"])
-        seats = [b for b in LABELS if not self.gov.blocked(b)]
+    def _council(self, run: dict[str, Any], turn: dict[str, Any], lead: list[str] | None = None, named: list[str] | None = None, each: bool = False) -> None:
+        """lead：由谁来综合，第一位是主持人。主持人交过来的会审，综合也归主持人；不给就按综合这个角色的顺序找人（老办法，三家都占席）。
+        named：点了名的席位。主持人方式下没点名时，席位是主持人以外的各家——主持人只点名和综合，不另外作答，省一次调用；
+        别家凑不够两方（顾问策略下，或者有一家用不了）时，主持人才补一席。
+        each：只让被点名的几家各自回答，不综合。用户自己 @ 了几家就是这样：他要的是这几家各自的话，不是会审。"""
+        cwd, question = self._cwd(run), self._task(turn)
+        advisor = self.config.get()["workflow"]["advisor"]  # 顾问的额度金贵，不占会审的席位
+        host = lead[0] if lead else None
+        if named:
+            pool = [b for b in named if b in LABELS]
+        elif host:
+            pool = [b for b in LABELS if b not in (advisor, host)]
+            if len([b for b in pool if not self.gov.blocked(b)]) < 2:
+                pool.append(host)
+        else:
+            pool = [b for b in LABELS if b != advisor]
+        seats = [b for b in pool if not self.gov.blocked(b)]
         fit = [b for b in seats if self.gov.level(b) < 2]
         if len(fit) >= 2:  # 够两家就能会审，快到底的歇着
             self._saving(run, [f"{'、'.join(LABELS[b] for b in seats if b not in fit)} 快到底了，这次不参加会审。"] if len(fit) < len(seats) else [])
         else:
             self._gate(run, turn, self._spread(seats)[::-1])
             fit = seats
-        fit += [b for b in LABELS if b not in seats]  # 用不了的也列出来，说明为什么缺席
-        prompt = prompts.with_history(prompts.answer(question, bool(run["workspace"])), self._history(run["turns"][:-1]))
+        fit += [b for b in pool if b not in seats]  # 该到而用不了的也列出来，说明为什么缺席
+        # 主持人交过来的会审：作答的各家不带之前的对话，只看主持人写的任务说明和用户的原话。
+        # 之前的对话里往往有主持人自己对同一件事的看法，带上了就谈不上独立；要讨论的内容由主持人写进任务说明。
+        # 用户自己点名的会审没有任务说明，老办法也没有主持人，这两种照旧带上之前的对话，不然各家不知道在说什么。
+        alone = bool(lead) and bool((turn.get("brief") or "").strip())
+        # 每一家都能自己打开内置浏览器看，各用各的一页。开了“操作内置浏览器”就什么网站都能去（照旧先问用户），没开就只看本机的项目预览页。
+        site, roam = self._live(run), self.config.get()["browser"]["control"]
+        look = True if roam else "local!" if site else False
+        prompt = prompts.with_history(prompts.answer(question, bool(run["workspace"]), prompts.look(site, roam)), "" if alone else self._history(run, run["turns"][:-1]))
 
         def one(name: str) -> tuple[str, str] | None:
-            step = self._step(run, "answer", "独立回答")
-            res = self._ask(run, step, "answer", [name], prompt, cwd)
+            step = self._step(run, "answer", "回答" if each else "独立回答")
+            res = self._ask(run, step, "answer", [name], prompt, cwd, browser=look, mine=True)
             self._end(run, step, "done" if res else "skipped", res.text if res else "这一席缺席。")
             return (name, res.text) if res else None
 
@@ -976,7 +1509,11 @@ class Engine:
             got = [a for a in pool.map(one, fit) if a]
         self._guard_tree(run)
         if not got:
-            raise Stop("三家都不可用，没法会审。")
+            raise Stop("被点名的几家现在都用不了。" if each else "该到场的几家都用不了，没法会审。")
+        if each:  # 各自的回答就是结果，按点名的顺序摆出来
+            turn["sources"] = {str(i + 1): name for i, (name, _) in enumerate(got)}
+            turn.update(result="\n\n".join(f"{LABELS[name]}：\n{text}" for name, text in got), lead=got[0][0])
+            return
         random.shuffle(got)  # 打乱并匿名，综合者看不出哪份是自己写的
         tagged = list(zip("甲乙丙", got))
         turn["sources"] = {tag: name for tag, (name, _) in tagged}
@@ -984,7 +1521,7 @@ class Engine:
             turn.update(verdict="alone", result=got[0][1], lead=got[0][0])
             return
         step = self._step(run, "synth", "综合")
-        res = self._ask(run, step, "synth", [*([turn["options"]["body"]] if turn["options"]["chosen"] else []), *self._spread(self.config.get()["roles"]["synth"])],
+        res = self._ask(run, step, "synth", lead or [*([turn["options"]["body"]] if turn["options"]["chosen"] else []), *self._spread(self.config.get()["roles"]["synth"])],
                         prompts.synth(question, [(tag, text) for tag, (_, text) in tagged]), cwd)
         if not res:
             raise Stop("没有人能做综合，各自的回答仍可查看。" + self._why(step))
@@ -993,13 +1530,28 @@ class Engine:
 
     def _solo(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
         step = self._step(run, "answer", "回答")
-        question = prompts.with_files(turn["prompt"], turn["files"])
-        # 用户点名的就只问那家；自动选的人不在，就换别家。
-        chain = [turn["options"]["body"]] if turn["options"]["chosen"] else self._spread([turn["options"]["body"], *self.config.get()["roles"]["answer"]])
+        question, flow = self._task(turn), self.config.get()
+        # 用户点名的就只问那家；自动选的人不在，就换别家。主持人方式下，没点名的直答也归主持人那几家。
+        chain = [turn["options"]["body"]] if turn["options"]["chosen"] else self._spread([b for b in flow["roles"]["host"] if b != flow["workflow"]["advisor"]]) if flow["workflow"]["flow"] == "host" \
+            else self._spread([turn["options"]["body"], *flow["roles"]["answer"]])
         res = self._ask(run, step, "answer", chain, prompts.answer(question, bool(run["workspace"])), self._cwd(run), resume=True)
         self._guard_tree(run)
         if not res:
             raise Stop("没能得到回答。" + self._why(step))
+        self._end(run, step, "done", res.text)
+        turn.update(result=res.text, lead=step["body"])
+
+    def _browse(self, run: dict[str, Any], turn: dict[str, Any], who: str | None = None) -> None:
+        """替用户在右侧栏的网页上动手。只给读文件和操作浏览器的工具，不能写文件、不能跑命令。who：用户点名的那一家，是它就只找它。"""
+        step = self._step(run, "browse", "操作浏览器")
+        question = self._task(turn)
+        flow = self.config.get()
+        # 顾问不干这种一步一步的活；用户点名了谁就只找谁。
+        chain = [who] if who else [turn["options"]["body"]] if turn["options"]["chosen"] else self._spread([b for b in flow["roles"]["browse"] if b != flow["workflow"]["advisor"]])
+        res = self._ask(run, step, "browse", chain, prompts.browse(question), self._cwd(run), resume=True, browser=True)
+        self._guard_tree(run)
+        if not res:
+            raise Stop("没有人能来操作浏览器。" + self._why(step))
         self._end(run, step, "done", res.text)
         turn.update(result=res.text, lead=step["body"])
 
@@ -1018,6 +1570,14 @@ class Engine:
         return {"ok": res.ok, "text": res.text[:200], "error": res.error[:600], "seconds": round(res.seconds, 1)}
 
     def shutdown(self) -> None:
+        self._quit.set()
+        self.plugins.shutdown()
+        if self._tools_out:  # 在 agy 里登记过工具服务，走之前撤掉
+            for name in LABELS:
+                body = make(name, self.config.get())
+                if hasattr(body, "forget_tools"):
+                    body.forget_tools()
+                    break
         with self._lock:
             for event in self._cancel.values():
                 event.set()

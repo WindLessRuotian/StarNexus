@@ -1,7 +1,12 @@
-"""隔离工作区：所有写操作都发生在独立的 git worktree，用户点“应用”才回到原项目。"""
+"""隔离工作区：所有写操作都发生在独立的 git worktree，用户点“应用”才回到原项目。
+
+用户的文件夹不必是 git 仓库。不是的话（或者是，但 git 不肯认，比如文件夹是这台电脑上另一个账号建的），
+星枢在自己的数据目录里替它保管一份版本记录，不往用户的文件夹里放任何东西。用户不需要知道 git 是什么。
+"""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -19,11 +24,46 @@ class GitError(RuntimeError):
     pass
 
 
+# 星枢替“不是仓库的文件夹”保管版本记录的地方，由引擎在启动时填上。
+SHADOWS: Path | None = None
+# 没有 .gitignore 的普通文件夹里，这些通常又大又不该进快照。
+SKIP = "node_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\n.DS_Store\nThumbs.db\n"
+
+
+def shadow_of(path: Path) -> Path | None:
+    """这个文件夹的版本记录如果由星枢保管，返回保管的位置。"""
+    if not SHADOWS:
+        return None
+    key = os.path.normcase(str(Path(path).resolve()))
+    home = SHADOWS / hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+    return home if (home / "HEAD").is_file() else None
+
+
+def adopt(path: Path) -> Path:
+    """让一个文件夹能被隔离和还原，返回它的根。本来就是能用的仓库就用它自己的；否则由星枢另外保管一份记录。"""
+    found = repo_root(path)
+    if found:
+        return found
+    if not SHADOWS:
+        raise GitError("这个文件夹还不是 git 仓库")
+    path = Path(path).resolve()
+    home = SHADOWS / hashlib.sha1(os.path.normcase(str(path)).encode("utf-8")).hexdigest()[:16]
+    home.parent.mkdir(parents=True, exist_ok=True)
+    git(home.parent, "init", "--bare", str(home))
+    (home / "info").mkdir(exist_ok=True)
+    (home / "info" / "exclude").write_text(SKIP, encoding="utf-8")
+    (home / "workfolder.txt").write_text(str(path), encoding="utf-8")  # 给人看的：这份记录是哪个文件夹的
+    return path
+
+
 def git_bytes(cwd: Path, *args: str, stdin: bytes | None = None, env: dict | None = None) -> bytes:
     full = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", **(env or {})}
     # 从别的 git 钩子里启动时，这些变量会把命令引到错误的仓库。
     for key in ("GIT_DIR", "GIT_WORK_TREE"):
         full.pop(key, None)
+    home = shadow_of(cwd)
+    if home:  # 这个文件夹的记录在星枢这边：明说记录在哪、文件在哪，git 就不会去文件夹里找，也不管文件夹是谁建的
+        full.update(GIT_DIR=str(home), GIT_WORK_TREE=str(Path(cwd).resolve()))
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=off", "-c", "core.longpaths=true", *args],
         cwd=str(cwd), input=stdin, capture_output=True, env=full, creationflags=NO_WINDOW,
@@ -39,6 +79,8 @@ def git(cwd: Path, *args: str, **kw) -> str:
 
 
 def repo_root(path: Path) -> Path | None:
+    if shadow_of(path):
+        return Path(path).resolve()
     try:
         return Path(git(path, "rev-parse", "--show-toplevel"))
     except (GitError, OSError):

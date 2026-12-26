@@ -12,7 +12,6 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 BODIES = ("claude", "gpt", "gemini")
-EDITION = ""  # 填 advisor 时，不带参数启动就是顾问版
 FROZEN = bool(getattr(sys, "frozen", False))  # 打包成 exe 后为真
 
 
@@ -22,7 +21,7 @@ def _home() -> Path:
         return Path(os.environ["TRIBODY_HOME"]).resolve()
     if not FROZEN:
         return ROOT
-    return Path(os.environ["LOCALAPPDATA"]) / ("StarNexus-Advisor" if EDITION == "advisor" else "StarNexus")
+    return Path(os.environ["LOCALAPPDATA"]) / "StarNexus"
 
 
 HOME = _home()
@@ -47,21 +46,26 @@ DEFAULTS: dict[str, Any] = {
             "via": "cli",
             "enabled": True, "bin": "", "model": "claude-opus-5-6", "light_model": "", "saver_model": "claude-sonnet-5-6",
             "effort": "medium", "reserve_pct": 5, "cap_5h": 0, "idle_timeout_s": 900,
+            # context_tokens：这家的模型一次能装多少 token，0 表示不知道。对话压缩的阈值不会超过已知值的六成。
+            # Claude 的 100 万来自官方文档（2026-12）；GPT 和 Gemini 在本机查不到，留给用户填。
+            "context_tokens": 1_000_000,
             # 关：主笔只能读写文件，命令由星枢代跑。开：用 Claude Code 的 auto 权限模式。
             "allow_commands": False,
         },
         "gpt": {
             "enabled": True, "bin": "", "model": "gpt-6.3-astra", "light_model": "", "saver_model": "gpt-6-luna",
-            "effort": "medium", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 900,
+            "effort": "medium", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 900, "context_tokens": 0,
         },
         "gemini": {
             "enabled": True, "bin": "", "model": "gemini-4-neon-medium", "light_model": "", "saver_model": "",
-            "effort": "", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 240,
+            "effort": "", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 240, "context_tokens": 0,
         },
     },
     # 每个角色按顺序找人，前一个不可用就换下一个。
-    # 按特长排的：Claude 写代码；GPT 查逻辑、也能接手写；Gemini 通读项目、看图、核对需求。
+    # 按特长排的：Gemini 主持（理解用户、决定做法、综合）、通读项目、看图、核对需求；Claude 的额度留给写代码；GPT 查逻辑、也能接手写。
     "roles": {
+        # 主持人：用户的每句话先到它这里，由它决定自己答还是交给哪种做法。它只能读，改文件只能交给协作开发。
+        "host": ["gemini", "gpt", "claude"],
         "scout": ["gemini"],
         "plan": ["claude", "gpt", "gemini"],
         "build": ["claude", "gpt", "gemini"],
@@ -69,6 +73,7 @@ DEFAULTS: dict[str, Any] = {
         "synth": ["claude", "gpt", "gemini"],
         "answer": ["claude", "gpt", "gemini"],
         "route": ["claude", "gpt", "gemini"],
+        "browse": ["gemini", "gpt", "claude"],
     },
     "workflow": {
         # 同时请这几位审查，各有各的检查重点（见 prompts.FOCUS）。缺席的由名单外的人按同样的重点补上。
@@ -82,18 +87,40 @@ DEFAULTS: dict[str, Any] = {
         "use_scout": True,
         # 改动涉及网页时，自动截图给审查者看。
         "screenshots": True,
-        # “自动”模式由谁判断意图：claude 或 deepseek（后者要先填 key）。
+        # 改动涉及网页时，让看图的那位审查者（还有写代码的人）自己在内置浏览器里打开预览页点一点。只碰本机的预览页；桌面窗口没开着就退回只看截图。
+        "live_check": True,
+        # 一句话进来以后怎么决定做法。host：交给主持人，它带着完整对话自己决定，每一步都摆在对话里；
+        # route：老办法，先让一个模型只看这一句话，在几种做法里选一种。
+        "flow": "host",
+        # deepseek（要先填 key）或 claude。主持人方式下，选了 deepseek 它只做预检：这句话简单还是复杂，决定主持人用轻量型号还是强型号。
+        # 老办法下，它决定“做什么”。
         "router": "claude",
         # 自动判断时，简单的任务用省的型号（各家的 saver_model）。用户点名了模型就不换。
         "auto_light": True,
         # 填 claude 时，它不写代码，只在方案有分歧、最后审查仍有争议时出主意。留空表示不用顾问。
         "advisor": "",
+        # Claude 用哪份额度：auto 自动（订阅的能用就用订阅的；没装或没登录，而 Gemini 能用，就借 Gemini 自带的那份），cli 只用订阅的，agy 只用 Gemini 自带的。
+        # 用 Gemini 自带的那份时走“顾问策略”（见下面的 ADVISOR）：那份额度少，Claude 只当顾问。
+        "claude_from": "auto",
+        # 对话累计超过这么多 token（估算）就自动压缩：最早的几轮写成摘要，最初的要求和最近几轮保留原文。
+        "compact_tokens": 500_000,
+        # 给每个项目文件夹记一份长期笔记，跨对话带上。
+        "memory": True,
         "step_timeout_s": 2700,
         "check_timeout_s": 900,
     },
     # 省额规则：剩余低于 low_pct 就少走步骤、小活换省的型号；低于 ask_pct，开发和会审先停下来问用户；
     # 一个任务用掉某家 task_pct 个百分点也会停下来问。再低于各家的 reserve_pct 就不派活了。
     "saver": {"on": True, "low_pct": 30, "ask_pct": 15, "task_pct": 40},
+    # 让模型操作右侧栏里的网页（读、点、输入）。control 默认关；sites 是用户点过“一直允许”的网站。
+    "browser": {"control": False, "sites": []},
+    # 桌宠：一个浮在桌面上的小人，跟着星枢的状态演动画。默认不出来；size 是人物的高度（像素）。只在桌面程序里有。
+    "pet": {"on": False, "size": 220},
+    # 程序本身的设置。close：点窗口的关闭时，tray 是收到右下角的托盘里接着跑，quit 是整个退出（没做完的任务后台会做完再退）。
+    # works：让星枢自己新建项目时放在哪个文件夹；留空用默认的（安装版是“文档\星枢作品”）。
+    "app": {"close": "quit", "works": ""},
+    # 用户登记的插件（MCP 服务）：名字 → 启动命令和几个开关。密钥不在这里，另外加密存放。见 plugins.py。
+    "plugins": {},
     # 默认不把 API key 传给 CLI，避免绕过订阅、悄悄按量计费。
     "pass_api_keys": False,
     # 安装版每 6 小时看一次有没有新版本。
@@ -101,13 +128,40 @@ DEFAULTS: dict[str, Any] = {
     "projects": {},
 }
 
-# 顾问版：策略参考 TriBody-Agents。Gemini 做中枢，GPT 执行，Claude 走反重力自带的额度，只在关键处请教。
+# 顾问策略：订阅的 Claude 用不了、改借 Gemini（反重力）自带的那份 Claude 额度时用。策略参考 TriBody-Agents：Gemini 做中枢，GPT 执行，Claude 只在关键处请教。
+# 以前这是单独的一个“顾问版”，现在并进来了，由 workflow.claude_from 和检测结果决定用不用（见 server.App.strategy）。
 ADVISOR: dict[str, Any] = {
-    "bodies": {"claude": {"via": "agy", "model": "claude-opus-5-5-medium", "saver_model": "", "effort": "", "reserve_pct": 10, "cap_5h": 3, "idle_timeout_s": 240}},
-    "roles": {"scout": ["gemini"], "plan": ["gemini", "gpt"], "build": ["gpt", "gemini"], "review": ["gemini", "gpt"], "synth": ["gemini", "gpt"],
-              "answer": ["gemini", "gpt"], "route": ["gemini", "gpt"]},
+    "bodies": {"claude": {"via": "agy", "model": "claude-opus-5-5-medium", "saver_model": "", "effort": "", "reserve_pct": 10, "cap_5h": 3, "idle_timeout_s": 240, "context_tokens": 0}},
+    # 这时的 Claude 用的是反重力里附带的那点额度，比订阅少得多：不主持、不写代码、不占会审的席位，只当顾问。
+    "roles": {"host": ["gemini", "gpt"], "scout": ["gemini"], "plan": ["gemini", "gpt"], "build": ["gpt", "gemini"], "review": ["gemini", "gpt"], "synth": ["gemini", "gpt"],
+              "answer": ["gemini", "gpt"], "route": ["gemini", "gpt"], "browse": ["gemini", "gpt"]},
     "workflow": {"planners": ["gemini", "gpt"], "review_panel": ["gemini"], "advisor": "claude"},
 }
+# 两种策略各存各的那几项：在常规策略下调的分工顺序，不影响顾问策略的；反过来也一样。别的设置两边共用。
+SPLIT = (("roles",), ("bodies", "claude"), ("workflow", "planners"), ("workflow", "review_panel"), ("workflow", "advisor"))
+
+
+def _at(data: dict, path: tuple[str, ...]) -> Any:
+    for key in path:
+        if not isinstance(data, dict) or key not in data:
+            return None
+        data = data[key]
+    return data
+
+
+def _put(data: dict, path: tuple[str, ...], value: Any) -> None:
+    """把 path 这一项整份换成 value；value 是 None 就删掉（连带空了的上一层）。"""
+    if value is None:
+        if len(path) == 1:
+            data.pop(path[0], None)
+        elif isinstance(data.get(path[0]), dict):
+            _put(data[path[0]], path[1:], None)
+            if not data[path[0]]:
+                del data[path[0]]
+        return
+    for key in path[:-1]:
+        data = data.setdefault(key, {})
+    data[path[-1]] = copy.deepcopy(value)
 
 
 def data_dir() -> Path:
@@ -168,6 +222,7 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
         body["reserve_pct"] = _int(body["reserve_pct"], 0, 100, "保留额度")
         body["cap_5h"] = _int(body["cap_5h"], 0, 10000, "5 小时调用上限")
         body["idle_timeout_s"] = _int(body["idle_timeout_s"], 5, 7200, "无响应超时")
+        body["context_tokens"] = _int(body["context_tokens"], 0, 50_000_000, "上下文大小")
     for role, chain in list(cfg["roles"].items()) + [(k, cfg["workflow"][k]) for k in ("review_panel", "planners")]:
         if not isinstance(chain, list) or any(b not in BODIES for b in chain):
             raise ValueError(f"{role} 只能填 {', '.join(BODIES)}")
@@ -178,13 +233,38 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
         saver[key] = _int(saver[key], 0, 100, label)
     if saver["ask_pct"] > saver["low_pct"]:
         raise ValueError("“先问我”的百分比不能高于“开始省着用”的")
+    if not isinstance(cfg["pet"]["on"], bool):
+        raise ValueError("桌宠必须是开或关")
+    cfg["pet"]["size"] = _int(cfg["pet"]["size"], 120, 480, "桌宠的大小")
+    if cfg["app"]["close"] not in ("quit", "tray"):
+        raise ValueError("关闭窗口时只能选收到托盘或直接退出")
+    works = cfg["app"]["works"]
+    if not isinstance(works, str) or (works and not (Path(works).is_absolute() and Path(works).is_dir())):
+        raise ValueError("新项目的保存位置要是一个已经存在的文件夹")
+    if not isinstance(cfg["browser"]["control"], bool):
+        raise ValueError("操作浏览器必须是开或关")
+    from .browser import clean_sites  # 放在这里导入，免得两个模块互相等
+    cfg["browser"]["sites"] = clean_sites(cfg["browser"]["sites"])
+    from .plugins import clean as clean_plugins
+    cfg["plugins"] = clean_plugins(cfg["plugins"])
     flow = cfg["workflow"]
     if cfg["bodies"]["claude"]["via"] not in ("cli", "agy"):
         raise ValueError("Claude 的来源只能是 cli 或 agy")
     if flow["advisor"] not in ("", *BODIES):
         raise ValueError("顾问只能填三家之一")
+    if flow["claude_from"] not in ("auto", "cli", "agy"):
+        raise ValueError("Claude 用哪份额度只能选 auto、cli 或 agy")
+    if flow["flow"] not in ("host", "route"):
+        raise ValueError("决定做法的方式只能选 host 或 route")
+    if not cfg["roles"]["host"]:
+        raise ValueError("主持人至少要有一家")
     if flow["router"] not in ("claude", "deepseek"):
         raise ValueError("意图判断只能选 claude 或 deepseek")
+    if not isinstance(flow["live_check"], bool):
+        raise ValueError("实际打开页面检查必须是开或关")
+    if not isinstance(flow["memory"], bool):
+        raise ValueError("项目笔记必须是开或关")
+    flow["compact_tokens"] = _int(flow["compact_tokens"], 1000, 50_000_000, "自动压缩的阈值")
     flow["max_rounds"] = _int(flow["max_rounds"], 0, 5, "返工轮数")
     flow["step_timeout_s"] = _int(flow["step_timeout_s"], 10, 86400, "单步超时")
     flow["check_timeout_s"] = _int(flow["check_timeout_s"], 5, 86400, "检查超时")
@@ -192,27 +272,77 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 class Config:
-    def __init__(self, path: Path | None = None, overrides: dict | None = None, profile: dict | None = None):
-        self._base = _merge(DEFAULTS, profile or {})  # 这个版本的默认值；用户改过的存在文件里
+    """设置。文件里只存和默认值不同的部分。
+
+    有两种策略：常规的，和顾问的（advising）。SPLIT 里那几项两种策略各有各的默认值、各存各的：
+    常规策略下改的直接存在文件里；顾问策略下改的存在文件的 "advising" 这一项底下。别的设置两边共用。"""
+
+    def __init__(self, path: Path | None = None, overrides: dict | None = None, advising: bool = False):
         self.path = path or data_dir() / "config.json"
         self._lock = threading.Lock()
-        saved: dict[str, Any] = {}
+        self._saved: dict[str, Any] = {}
         if self.path.exists():
-            saved = json.loads(self.path.read_text(encoding="utf-8"))
-        self._data = validate(_merge(_merge(self._base, saved), overrides or {}))
+            self._saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self._overrides, self.advising = overrides or {}, advising
+        self._data = self._build(advising)
+
+    def _defaults(self, advising: bool) -> dict[str, Any]:
+        return _merge(DEFAULTS, ADVISOR) if advising else DEFAULTS
+
+    def _build(self, advising: bool) -> dict[str, Any]:
+        """某种策略下实际生效的设置。"""
+        data = _merge(DEFAULTS, {k: v for k, v in self._saved.items() if k != "advising"})
+        if advising:
+            for path in SPLIT:  # 这几项不看常规策略下改过什么：先回到顾问策略的默认值，再叠上顾问策略下改过的
+                _put(data, path, _at(self._defaults(True), path))
+            data = _merge(data, self._saved.get("advising") or {})
+        return validate(_merge(data, self._overrides))
 
     def get(self) -> dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._data)
+
+    def peek(self, advising: bool) -> dict[str, Any]:
+        """另一种策略下的设置长什么样（不切换过去）。检测订阅版 Claude 在不在时要用常规策略里它的程序路径。"""
+        with self._lock:
+            return self._build(advising)
+
+    def advise(self, advising: bool) -> bool:
+        """切换策略。返回是不是真的变了。"""
+        with self._lock:
+            if advising == self.advising:
+                return False
+            self.advising, self._data = advising, self._build(advising)
+            return True
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         unknown = set(patch) - set(DEFAULTS)
         if unknown:
             raise ValueError(f"未知配置项：{', '.join(sorted(unknown))}")
         with self._lock:
-            new = validate(_merge(self._data, patch))
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(_changes(self._base, new), ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
-            self._data = new
-            return copy.deepcopy(new)
+            return self._write(validate(_merge(self._data, patch)))
+
+    def replace(self, key: str, value: Any) -> dict[str, Any]:
+        """把某一项整份换掉。合并只会添和改，删东西要用这个。"""
+        if key not in DEFAULTS:
+            raise ValueError(f"未知配置项：{key}")
+        with self._lock:
+            return self._write(validate({**copy.deepcopy(self._data), key: value}))
+
+    def _write(self, new: dict[str, Any]) -> dict[str, Any]:
+        saved = _changes(DEFAULTS, new)
+        if self.advising:  # 那几项各存各的：这次改的记到顾问策略名下，常规策略名下的原样留着
+            mine: dict[str, Any] = {}
+            for path in SPLIT:
+                diff = _changes({"x": _at(self._defaults(True), path)}, {"x": _at(new, path)}).get("x")
+                _put(mine, path, diff)
+                _put(saved, path, _at(self._saved, path))
+            if mine:
+                saved["advising"] = mine
+        elif self._saved.get("advising"):
+            saved["advising"] = self._saved["advising"]
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
+        self._saved, self._data = saved, new
+        return copy.deepcopy(new)

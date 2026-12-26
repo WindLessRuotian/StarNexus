@@ -7,12 +7,11 @@ Set-Location $root
 function Test-Exit($what) { if ($LASTEXITCODE) { throw "$what 失败，退出码 $LASTEXITCODE" } }
 
 $env:PYTHONUTF8 = "1"
-$info = (python -c "from tribody import __version__ as v; from tribody.config import EDITION as e; print(v + '|' + e)") -split "\|"
+$info = python -c "from tribody import __version__ as v; print(v)"
 Test-Exit "读取版本"
-$version = ($info[0] -split "\.")[0..1] -join "."
+$version = ($info -split "\.")[0..1] -join "."
 $version = "$version.$Build"
-$advisor = $info[1] -eq "advisor"
-$name = if ($advisor) { "StarNexus-Advisor" } else { "StarNexus" }
+$name = "StarNexus"
 
 New-Item -ItemType Directory -Force build | Out-Null
 [IO.File]::WriteAllText("$root\build\version.txt", $version)
@@ -24,8 +23,8 @@ if (-not (Test-Path build\venv)) { python -m venv build\venv; Test-Exit "建虚�
     --hidden-import tkinter.filedialog packaging\entry.py
 Test-Exit "打包后台"
 
-$appId = if ($advisor) { "local.starnexus.advisor" } else { "local.starnexus" }
-$title = if ($advisor) { "星枢 顾问版" } else { "星枢" }
+$appId = "local.starnexus"
+$title = "星枢"
 $pkg = Get-Content desktop\package.json -Raw -Encoding UTF8 | ConvertFrom-Json
 $electron = $pkg.devDependencies.electron
 $shell = "build\shell"
@@ -33,7 +32,7 @@ New-Item -ItemType Directory -Force $shell | Out-Null
 Copy-Item desktop\main.js, desktop\preload.js, desktop\icon.png $shell -Force
 $config = [ordered]@{
     name = $name.ToLower(); productName = $title; version = $version; description = "Claude, GPT and Gemini desktop workspace"; author = "WindLessRuotian"
-    main = "main.js"; edition = $info[1]
+    main = "main.js"
     build = [ordered]@{
         appId = $appId; electronVersion = $electron; asar = $true; npmRebuild = $false
         directories = @{ output = "$root\dist" }

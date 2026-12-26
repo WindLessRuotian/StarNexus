@@ -24,7 +24,7 @@ URL = "https://api.deepseek.com/chat/completions"
 BALANCE_URL = "https://api.deepseek.com/user/balance"
 MODEL = "deepseek-flash"
 TIMEOUT = 8
-ACTIONS = ("open", "chat", "council", "build")
+ACTIONS = ("open", "chat", "council", "build", "browse")
 # 换用之前的考题：(话, 有没有待定改动, 对的做法, 情形)。情形：has 已选文件夹；none 没选；文件名表示附了文件、没选文件夹。
 # build 在没选文件夹时还要看 target：new 要给出项目名，old 要留空。
 EXAM = [("打开 github 看看有没有类似的粒子效果项目", False, ("open", "chat"), "has", ""), ("让我看看刚才做的网页", False, ("open",), "has", ""),
@@ -33,7 +33,10 @@ EXAM = [("打开 github 看看有没有类似的粒子效果项目", False, ("op
         ("你们三个讨论一下要不要用 React", False, ("council",), "has", ""), ("解释一下 resize 这段代码", True, ("chat",), "has", ""),
         ("标题太小了", True, ("build",), "has", ""), ("我想看下 MDN 上 canvas 的文档", False, ("open",), "has", ""),
         ("帮我做一个番茄钟网页", False, ("build",), "none", "new"), ("把我项目里的登录按钮改成蓝色", False, ("build",), "none", "old"),
-        ("总结一下这份合同", False, ("chat",), "合同.pdf", ""), ("按这份需求把网站做出来", False, ("build",), "需求.docx", "new")]
+        ("总结一下这份合同", False, ("chat",), "合同.pdf", ""), ("按这份需求把网站做出来", False, ("build",), "需求.docx", "new"),
+        # 带网址不等于“打开”：让模型去读的是提问，让几家都去读的是会审，用户自己想看才是打开
+        ("都看一下这个项目https://github.com/example/starmap", False, ("council",), "has", ""), ("帮我看看这个仓库写得怎么样 https://github.com/example/starmap", False, ("chat",), "has", ""),
+        ("打开 https://github.com/example/starmap", False, ("open",), "has", "")]
 EXAM_HISTORY = "用户：做一个科技感网页\n助手：已新建 index.html，含粒子背景和三张卡片。"
 
 
@@ -132,12 +135,13 @@ class DeepSeek:
         with self._lock:
             self.note, self._rest_until = note, time.time() + seconds
 
-    def ask(self, prompt: str) -> Answer:
-        """出任何问题都返回带原因的 Answer，由调用方换回 Claude。"""
+    def ask(self, prompt: str, sized: bool = False) -> Answer:
+        """出任何问题都返回带原因的 Answer，由调用方换回 Claude。sized：只问“简单还是复杂”，不问做什么。"""
         start = time.monotonic()
-        body = {"model": MODEL, "messages": [{"role": "user", "content": prompt + "\n\n只输出 JSON，例如："
-                                              '{"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}'}],
-                "response_format": {"type": "json_object"}, "thinking": {"type": "disabled"}, "max_tokens": 300}
+        shape = '{"to": [], "size": "normal", "reason": "要推理"}' if sized else '{"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}'
+        body = {"model": MODEL, "messages": [{"role": "user", "content": prompt + "\n\n只输出 JSON，例如：" + shape}],
+                # temperature 0：这是在做判断，不是在写东西，同一句话每次都该得到同一个结果
+                "response_format": {"type": "json_object"}, "thinking": {"type": "disabled"}, "max_tokens": 300, "temperature": 0}
         out = Answer(status="error")
         try:
             req = urllib.request.Request(URL, json.dumps(body).encode(), {"Authorization": f"Bearer {self._key()}", "Content-Type": "application/json"})
@@ -146,9 +150,10 @@ class DeepSeek:
             usage = reply.get("usage") or {}
             out.tokens_in, out.tokens_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
             data = json.loads(reply["choices"][0]["message"]["content"])
-            if not isinstance(data, dict) or data.get("action") not in ACTIONS:
+            if not isinstance(data, dict) or (data.get("size") not in ("light", "normal") if sized else data.get("action") not in ACTIONS):
                 raise ValueError("没有按格式回答")
-            out.data = {"action": data["action"], "target": str(data.get("target") or ""), "who": str(data.get("who") or "").lower(), "size": "light" if data.get("size") == "light" else "normal", "reason": str(data.get("reason") or "")[:60]}
+            out.data = {"size": data["size"], "reason": str(data.get("reason") or "")[:60],
+                        "to": [x.strip().lower() for x in (data.get("to") if isinstance(data.get("to"), list) else []) if isinstance(x, str)]} if sized else {"action": data["action"], "target": str(data.get("target") or ""), "who": str(data.get("who") or "").lower(), "size": "light" if data.get("size") == "light" else "normal", "reason": str(data.get("reason") or "")[:60]}
             out.status, self.note = "ok", ""
         except urllib.error.HTTPError as exc:
             exc.close()

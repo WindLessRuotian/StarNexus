@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
-from .config import EDITION, FROZEN, Config
+from .config import FROZEN, Config
 from .process import NO_WINDOW
 
-NAME = "StarNexus-Advisor" if EDITION == "advisor" else "StarNexus"
+NAME = "StarNexus"
 REPO = f"WindLessRuotian/{NAME}"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 EVERY = 6 * 3600
