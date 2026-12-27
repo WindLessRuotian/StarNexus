@@ -14,12 +14,7 @@ from pathlib import Path
 
 from .bodies import LABELS, demo_command, make
 from .config import BODIES, FROZEN, HOME, ROOT, Config, data_dir
-
-INSTALL = {
-    "claude": ("irm https://claude.ai/install.ps1 | iex", "claude  （打开后按提示登录订阅账号；用 npm 装的写成 claude.cmd）"),
-    "gpt": ("npm.cmd install -g @openai/codex", "codex.cmd login"),
-    "gemini": ("irm https://antigravity.google/cli/install.ps1 | iex", "agy  （打开后用 Google 账号登录）"),
-}
+from .members import MEMBERS
 
 
 def alert(text: str) -> None:
@@ -58,7 +53,7 @@ def doctor() -> int:
     for name in BODIES:
         body = make(name, config)
         cmd = body.command()
-        install, login = INSTALL[name]
+        install, login = MEMBERS[name].manual  # 手动安装、手动登录各怎么说，在成员登记表里
         print(f"\n{LABELS[name]}")
         if not cmd:
             bad += 1
@@ -73,7 +68,7 @@ def doctor() -> int:
                None: f"  登录：查不到状态。先运行一次：{login}"}[state])
         for q in body.read_quota():
             print(f"  额度：{q['window']} 剩 {q['left_pct']}%")
-    print("\n三家都已就绪。" if not bad else f"\n还有 {bad} 家没就绪。缺一两家也能用，任务会自动改派。")
+    print("\n各家都已就绪。" if not bad else f"\n还有 {bad} 家没就绪。缺一两家也能用，任务会自动改派。")
     return 1 if bad else 0
 
 

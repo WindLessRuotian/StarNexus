@@ -1,5 +1,6 @@
 """用替身 CLI 走真实的进程、git 和 HTTP 路径；不联网，不调用模型。"""
 
+import copy
 import hashlib
 import http.client
 import http.server
@@ -20,13 +21,13 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from tribody import browser, desktop, gitops, intent, plugins, prompts, router, shots, viewer
+from tribody import browser, desktop, gitops, intent, members, plugins, prompts, router, shots, viewer
 from tribody.browser import Refused
 from tribody.config import helper
 from tribody.bodies import AGY_BROWSE, make, parse_reset, tool_line, Body, Claude, Codex, Gemini, Result, classify, demo_command, extract_json
-from tribody import setup, update
+from tribody import bodies as bodies_mod, setup, update
 from tribody.process import NO_WINDOW
-from tribody.config import ADVISOR, BODIES, DEFAULTS, Config
+from tribody.config import ADVISOR, BODIES, DEFAULTS, Config, lineup_of
 from tribody.engine import Engine, Stop, estimate
 from tribody.server import App, make_server
 from tribody.viewer import CannotShow
@@ -179,7 +180,7 @@ class BuildFlow(Base):
         cfg.update({"bodies": {"gpt": {"good": "  写界面，  审美好 ", "bad": "长文档"}}})
         self.assertEqual(prompts.forte("gpt", cfg.get()["bodies"]["gpt"]), "写界面， 审美好。不适合：长文档")
         cfg.update({"bodies": {"gpt": {"good": "", "bad": ""}}})
-        self.assertEqual(prompts.forte("gpt", cfg.get()["bodies"]["gpt"]), prompts.FORTE["gpt"], "两格都留空就用自带的说法")
+        self.assertEqual(prompts.forte("gpt", cfg.get()["bodies"]["gpt"]), members.MEMBERS["gpt"].forte, "两格都留空就用成员登记表里的说法")
         with self.assertRaises(ValueError):
             cfg.update({"bodies": {"gpt": {"good": "长" * 121}}})
         with self.assertRaises(ValueError):
@@ -293,7 +294,7 @@ class Chat(Base):
         with mock.patch.object(prompts, "synth", side_effect=lambda q, a: seen.append(a) or real(q, a)):
             run = self.wait(self.eng.create("council", "选哪个")["id"], "idle")
         self.assertEqual({t for t, _ in seen[0]}, set("甲乙丙"))
-        self.assertEqual(set(run["sources"].values()), set(BODIES))
+        self.assertEqual(set(run["sources"].values()), {"claude", "gpt", "gemini"}, "可选的成员没启用，不占席位，也不算缺席")
         self.assertIn("结论", run["result"])
 
     def test_council_of_one_says_so(self):
@@ -1401,7 +1402,7 @@ class SkillPacks(Base):
         cfg = self.app.config
         self.assertFalse(cfg.get()["workflow"]["commands"])
         off = {b: make(b, {**cfg.get(), "bodies": {**cfg.get()["bodies"], b: {**cfg.get()["bodies"][b], "command": None}}}) for b in BODIES}
-        self.assertEqual([bool(x.cfg.get("allow_commands")) for x in off.values()], [False, False, False])
+        self.assertEqual([bool(x.cfg.get("allow_commands")) for x in off.values()], [False] * len(BODIES))
         cfg.update({"workflow": {"commands": True}})
         on = {b: make(b, {**cfg.get(), "bodies": {**cfg.get()["bodies"], b: {k: v for k, v in cfg.get()["bodies"][b].items() if k != "command"}}}) for b in BODIES}
         claude, gpt, gem = (on[b].args(True, "", None, None) for b in ("claude", "gpt", "gemini"))
@@ -1411,6 +1412,8 @@ class SkillPacks(Base):
         reading = on["claude"].args(False, "", None, None)
         self.assertNotIn("Bash", " ".join(reading), "只是回答问题的步骤始终不能运行命令")
         self.assertNotIn("--dangerously-skip-permissions", " ".join(claude + gpt + gem))
+        qwen = on["qwen"]
+        self.assertEqual((qwen.args(True, "", None, None)[3], qwen.args(False, "", None, None)[3]), ("yolo", "plan"), "千问也一样：动手的步骤放行，只读的步骤还是只读")
         with self.assertRaises(ValueError):
             cfg.update({"workflow": {"commands": "yes"}})
 
@@ -2375,10 +2378,10 @@ class Wizard(Base):
             self.wizard(demo=True).start("gpt", "install")
 
     def test_claude_is_always_listed_even_when_borrowing_geminis(self):
-        self.assertEqual(self.wizard().names(), ["git", "claude", "gpt", "gemini"])
+        self.assertEqual(self.wizard().names(), ["git", "claude", "gpt", "gemini", "qwen", "glm", "deepseek", "kimi"])
         s = self.wizard()
         s.config.get.return_value["bodies"]["claude"]["via"] = "agy"
-        self.assertEqual(s.names(), ["git", "claude", "gpt", "gemini"], "向导里的 Claude 说的是订阅版，装不装由用户定")
+        self.assertEqual(s.names()[:4], ["git", "claude", "gpt", "gemini"], "向导里的 Claude 说的是订阅版，装不装由用户定")
 
 
 class Strategy(Base):
@@ -2440,6 +2443,55 @@ class Strategy(Base):
         again = Config(cfg.path, advising=True).get()  # 重新从文件读，两套都还在
         self.assertEqual((again["roles"]["build"], again["roles"]["review"], again["bodies"]["claude"]["cap_5h"], again["workflow"]["max_rounds"]), (["gpt", "gemini"], ["gpt", "gemini"], 9, 1))
         self.assertEqual(Config(cfg.path).get()["roles"]["build"], ["gpt", "claude", "gemini"])
+
+    def test_lineups_are_saved_reused_and_deleted(self):
+        """分工方案：两个自带模板跟着默认值走；自己的方案能存、能覆盖、能删，存下来不等于换用它。"""
+        cfg, shown = self.app.config, self.app.state()["templates"]
+        self.assertEqual(list(shown), ["标准", "顾问"])
+        self.assertEqual((shown["标准"]["roles"]["host"], shown["标准"]["review_panel"], shown["标准"]["advisor"]), (DEFAULTS["roles"]["host"], ["gpt", "gemini"], ""))
+        self.assertEqual((shown["顾问"]["roles"]["build"], shown["顾问"]["advisor"]), (["gpt", "gemini"], "claude"))
+        mine = lineup_of(cfg.get())
+        mine["roles"]["build"], mine["roles"]["scout"], mine["use_scout"] = ["gpt", "claude"], [], False
+        cfg.save_lineup("夜班", mine)
+        self.assertEqual(Config(cfg.path).get()["lineups"]["夜班"]["roles"]["build"], ["gpt", "claude"], "存进文件了")
+        self.assertEqual(cfg.get()["roles"]["build"], DEFAULTS["roles"]["build"], "存方案不等于换用它")
+        cfg.save_lineup("夜班", {**mine, "advisor": "gemini"})
+        self.assertEqual((list(cfg.get()["lineups"]), cfg.get()["lineups"]["夜班"]["advisor"]), (["夜班"], "gemini"), "同名的覆盖")
+        for name in ("标准", "顾问", "", " 夜班", "长" * 21):
+            with self.assertRaises(ValueError, msg=name):
+                cfg.save_lineup(name, mine)
+        for spoil in (lambda x: x["roles"].update(host=[]), lambda x: x["roles"].update(build=[]), lambda x: x.update(review_panel=[]), lambda x: x["roles"].update(host=["gpt", "gpt"]),
+                      lambda x: x["roles"].update(plan=["nobody"]), lambda x: x.update(advisor="nobody"), lambda x: x.update(use_scout="是"), lambda x: x["roles"].pop("synth")):
+            broken = copy.deepcopy(mine)
+            spoil(broken)
+            with self.assertRaises(ValueError):
+                cfg.save_lineup("坏的", broken)
+        cfg.save_lineup("夜班", None)
+        self.assertEqual((cfg.get()["lineups"], Config(cfg.path).get()["lineups"]), ({}, {}))
+        with self.assertRaises(KeyError):
+            cfg.save_lineup("夜班", None)
+
+    def test_required_roles_cannot_be_emptied_but_old_files_still_load(self):
+        for patch in ({"roles": {"build": []}}, {"workflow": {"review_panel": []}}, {"roles": {"host": []}}):
+            with self.assertRaises(ValueError):
+                self.app.config.update(patch)
+        old = self.tmp / "old.json"
+        old.write_text(json.dumps({"roles": {"build": []}, "workflow": {"review_panel": []}}), encoding="utf-8")
+        self.assertEqual(Config(old).get()["roles"]["build"], [], "以前存下的东西不能让程序起不来")
+
+    def test_empty_scout_is_skipped_and_empty_synth_falls_to_the_host(self):
+        self.app.config.update({"roles": {"scout": [], "synth": [], "host": ["gpt"]}})
+        run = self.wait(self.build(), "ready")
+        self.assertNotIn("scout", [s["role"] for s in run["steps"]], "侦察空着就不要这一步，也不能因此出错")
+        run = self.wait(self.eng.create("council", "选哪个")["id"], "idle")
+        self.assertEqual([s["body"] for s in run["steps"] if s["role"] == "synth"], ["gpt"], "综合空着由主持人兼任")
+
+    def test_lineups_over_http_only_through_their_own_door(self):
+        mine = lineup_of(self.app.config.get())
+        self.assertIn("早班", self.app.post(["lineups"], {"name": "早班", "lineup": mine})["config"]["lineups"])
+        self.assertIn("早班", self.app.post(["config"], {"lineups": {}, "roles": {"build": ["gpt", "claude"]}})["config"]["lineups"], "改别的设置时带来的旧副本不算数")
+        self.assertEqual(self.app.config.get()["roles"]["build"], ["gpt", "claude"], "换用哪一套就是改分工本身")
+        self.assertEqual(self.app.post(["lineups"], {"name": "早班", "delete": True})["config"]["lineups"], {})
 
     def test_switching_drops_claudes_old_sessions_and_waits_for_running_work(self):
         rid = self.eng.create("solo", "你好", options={"body": "claude"})["id"]
@@ -2528,6 +2580,289 @@ class AdvisorStrategy(Base):
 
     def test_brief_is_short(self):
         self.assertLess(len(prompts.advise_plan("长" * 9000, {"summary": "长" * 9000, "differences": ["长" * 9000]})), 3600)
+
+
+class Roster(Base):
+    """成员名单不止三家：在登记表里加一家（这里用 GPT 的替身顶着，叫 Nova），不改别处，整条流程就认得它。"""
+
+    FLOW = "host"
+
+    def setUp(self):
+        members.register(members.Member("nova", "Nova", names=("新星",), cli="Nova CLI", source="https://example.invalid/nova.ps1", login=("login",), logout=("logout",),
+                                        account="用你的 Nova 账号登录。", manual=("装 Nova", "nova login"), forte="测试用的第四家", color=("#226644", "#66ddaa"),
+                                        defaults={"model": "nova-1", "command": demo_command("gpt")}))
+        bodies_mod.CLASSES["nova"] = Codex
+        self.addCleanup(members.unregister, "nova")
+        self.addCleanup(bodies_mod.CLASSES.pop, "nova", None)
+        real = demo_command  # 替身程序只会演最早的三家：Nova 用 GPT 的那个替身
+        stand_in = mock.patch.dict(globals(), {"demo_command": lambda name: real("gpt" if name == "nova" else name)})
+        stand_in.start()
+        self.addCleanup(stand_in.stop)
+        super().setUp()
+
+    def test_a_registered_member_shows_up_everywhere(self):
+        state = self.app.state()
+        self.assertEqual(BODIES[-1], "nova")
+        self.assertEqual([(b["id"], b["label"], b["hands"], b["color"]) for b in state["bodies"]][-1], ("nova", "Nova", True, ["#226644", "#66ddaa"]))
+        self.assertEqual([(t["id"], t["label"], t["cli"], t["account"]) for t in state["setup"]][-1], ("nova", "Nova", "Nova CLI", "用你的 Nova 账号登录。"))
+        body = state["config"]["bodies"]["nova"]
+        self.assertEqual((body["model"], body["enabled"], body["reserve_pct"], body["good"]), ("nova-1", True, 10, ""), "没写的那几项用通用的默认值补上")
+        self.assertNotIn("nova", sum(DEFAULTS["roles"].values(), []), "默认的分工不动：新成员要用户自己拖进星座")
+        self.assertIn("nova", prompts.ROUTE_SCHEMA["properties"]["who"]["enum"])
+        self.assertEqual(setup.install_command("nova")[-1].split()[-3], "https://example.invalid/nova.ps1", "安装只运行登记表里那个地址上的脚本")
+        self.assertEqual((setup.login_args("nova"), setup.logout_args("nova")), (["login"], ["logout"]))
+        self.assertEqual(prompts.forte("nova", body), "测试用的第四家")
+        self.assertEqual(self.app.config.update({"roles": {"build": ["nova", "claude"]}, "workflow": {"advisor": "nova"}})["workflow"]["advisor"], "nova")
+        with self.assertRaises(ValueError):
+            self.app.config.update({"roles": {"build": ["nobody"]}})
+        with self.assertRaises(ValueError):
+            members.register(members.Member("nova2", "新星"))  # 名字不能和已有成员的重
+
+    def test_it_can_be_called_by_any_of_its_names(self):
+        self.assertEqual(prompts.mentions("@Nova 看看，@新星 再看看，@gpt 也看 a@nova.com"), ["nova", "gpt"])
+        self.assertEqual(prompts.unmention("@新星 应用吧"), " 应用吧")
+        self.assertEqual(prompts.handoff("好的。\n【星枢：交给 Nova】查一下")[1]["who"], "nova")
+        self.assertEqual(prompts.handoff("@Nova @Claude 各自说说")[1]["seats"], ["nova", "claude"])
+        run = self.wait(self.eng.create("auto", "@Nova 这个项目有什么用", str(self.repo))["id"], "idle")
+        self.assertEqual([s["body"] for s in run["steps"] if s["role"] in ("host", "answer")], ["nova"], "点了它的名就由它来答")
+
+    def test_it_can_build_and_sit_on_the_review_panel(self):
+        """Nova 当主笔，审查席是 GPT、Gemini、Nova：检查重点跟着席位走；Nova 不审自己写的，第三席由别家按第三席的重点补上。"""
+        self.app.config.update({"roles": {"build": ["nova", "claude"], "review": ["gpt", "gemini", "nova", "claude"]}, "workflow": {"review_panel": ["gpt", "gemini", "nova"], "max_rounds": 0}})
+        run = self.wait(self.build(), "ready")
+        self.assertEqual([s["body"] for s in run["steps"] if s["role"] == "build"], ["nova"])
+        seats = {s["title"]: s["body"] for s in run["steps"] if s["role"] == "review"}
+        self.assertEqual((seats["逻辑审查"], seats["需求审查"]), ("gpt", "gemini"), "第一席查逻辑，第二席查需求")
+        self.assertIn(seats["整体审查"], ("gpt", "gemini", "claude"), "第三席是主笔自己，换别家按这一席的重点审")
+        self.assertEqual((prompts.focus(0)[0], prompts.focus(2)[0], prompts.focus(4)[0]), ("逻辑审查", "整体审查", "整体审查（第 5 席）"))
+
+    def test_seat_order_decides_the_focus_not_the_model(self):
+        self.app.config.update({"workflow": {"review_panel": ["gemini", "gpt"], "max_rounds": 0}})
+        run = self.wait(self.build(), "ready")
+        self.assertEqual({s["title"]: s["body"] for s in run["steps"] if s["role"] == "review"}, {"逻辑审查": "gemini", "需求审查": "gpt"}, "换了座位，重点跟着座位走")
+
+
+class QwenMember(Base):
+    """千问：可选的成员，走千问的命令行。接法是照 0.32.0 的真实输出写的，这里用替身和录下来的输出样子来测。"""
+
+    FLOW = "host"
+
+    PLAN = ["qwen3.8-max", "qwen3.8-flash", "deepseek-v4-pro-0813", "deepseek-v4.1-flash", "glm-5.3", "minimax-m3"]  # 一份带别家型号的登录方式
+
+    def setUp(self):
+        self.qwen_home = Path(tempfile.mkdtemp())  # 这台电脑上真的千问设置不能影响测试：指到一个空文件夹
+        self.addCleanup(shutil.rmtree, self.qwen_home, True)
+        patch = mock.patch.dict(os.environ, {"QWEN_HOME": str(self.qwen_home)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        super().setUp()
+
+    def login(self, models=PLAN, own=()):
+        """models：套餐里带的型号，都用套餐的 key。own：(型号, key 的名字)，用户另外用那一家自己的 key 加进来的。"""
+        listed = [{"id": m, "envKey": "PLAN_API_KEY"} for m in models] + [{"id": m, "envKey": key} for m, key in own]
+        (self.qwen_home / "settings.json").write_text(json.dumps({"env": {"PLAN_API_KEY": "sk-不该出现", **{key: "sk-也不该出现" for _, key in own}},
+                                                                  "security": {"auth": {"selectedType": "openai"}}, "modelProviders": {"openai": listed}}), encoding="utf-8")
+
+    def body(self, **cfg):
+        return bodies_mod.Qwen({"idle_timeout_s": 30, **cfg})
+
+    def test_it_is_optional_and_off_until_the_user_wants_it(self):
+        state = self.app.state()
+        self.assertEqual(([b["id"] for b in state["bodies"]], [b["id"] for b in state["members"]]), (["claude", "gpt", "gemini"], ["claude", "gpt", "gemini", "qwen", "glm", "deepseek", "kimi"]), "没启用时不算在班")
+        row = next(t for t in state["setup"] if t["id"] == "qwen")
+        self.assertEqual((row["id"], row["label"], row["optional"], row["can_logout"]), ("qwen", "千问", True, False))
+        self.assertEqual(self.app.gov.blocked("qwen"), ("off", "已停用"))
+        self.assertNotIn("qwen", sum(DEFAULTS["roles"].values(), []) + DEFAULTS["workflow"]["review_panel"])
+        self.app.config.update({"bodies": {"qwen": {"enabled": True}}})
+        self.assertEqual([b["id"] for b in self.app.state()["bodies"]][-1], "qwen")
+        with self.assertRaises(KeyError):
+            self.app.setup.logout("qwen")  # 它没有退出登录的命令
+
+    def test_permission_levels_and_flags(self):
+        b = self.body()
+        self.assertEqual(b.args(False, "", None, None), ["--output-format", "stream-json", "--approval-mode", "plan", "--allowed-mcp-server-names", "xs_none"], "只读：不能改文件、不能跑命令，用户自己登记的工具服务一个都不带")
+        self.assertEqual(b.args(True, "", None, None)[3], "auto-edit", "动手：能改文件，跑命令的工具是关着的")
+        self.assertEqual(self.body(allow_commands=True).args(True, "", None, None)[3], "yolo", "开了命令开关才全部放行")
+        self.assertEqual(self.body(allow_commands=True).args(False, "", None, None)[3], "plan", "只读的步骤开了命令开关也还是只读")
+        schema = self.tmp / "s.json"
+        schema.write_text("{}", encoding="utf-8")
+        b.folders = [self.tmp / "附件 a&b"]
+        tail = b.args(True, "qwen3-coder", "sid-1", schema)[6:]
+        self.assertEqual(tail, ["--add-dir", str(self.tmp / "附件 a&b"), "--model", "qwen3-coder", "--json-schema", "@" + str(schema), "--resume", "sid-1"])
+        b.browser = {"XS_BROWSER_URL": "http://127.0.0.1:1", "XS_BROWSER_KEY": "k"}
+        b.attach(self.tmp / "scratch")
+        self.addCleanup(b.detach)
+        args = b.args(False, "", None, None)
+        spec = json.loads(Path(args[args.index("--mcp-config") + 1]).read_text(encoding="utf-8"))
+        self.assertEqual((list(spec["mcpServers"]), args[args.index("--allowed-tools") + 1], args[args.index("--allowed-mcp-server-names") + 1]), (["xs_browser"], "mcp__xs_browser", "xs_browser"))
+        self.assertEqual(b.env()["QWEN_CODE_SUPPRESS_YOLO_WARNING"], "1")
+
+    def test_reads_its_real_output(self):
+        """这几行是从真的千问（0.32.0）的输出里抄下来的样子。"""
+        b, out, seen = self.body(), Result(False, status="error"), []
+        for ev in ({"type": "system", "subtype": "init", "session_id": "s-1", "permission_mode": "plan"},
+                   {"type": "stream_event", "session_id": "s-1", "event": {"type": "goal_state"}},
+                   {"type": "assistant", "session_id": "s-1", "parent_tool_use_id": None, "message": {"content": [{"type": "thinking", "thinking": "想一想"}]}},
+                   {"type": "assistant", "session_id": "s-1", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "name": "read_file", "input": {"file_path": "D:/p/note.txt"}}, {"type": "tool_use", "name": "tool_search", "input": {}}]}},
+                   {"type": "user", "session_id": "s-1", "message": {"role": "user", "content": [{"type": "tool_result", "content": "暗号是 蓝鲸七号"}]}},
+                   {"type": "assistant", "session_id": "s-1", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "name": "run_shell_command", "input": {"command": "git status"}}]}},
+                   {"type": "assistant", "session_id": "s-1", "parent_tool_use_id": None, "message": {"content": [
+                       {"type": "tool_use", "name": "tool_call", "input": {"name": "mcp__xs_web__web_read", "arguments": {"url": "https://example.com"}}},
+                       {"type": "tool_use", "name": "tool_call", "input": {"name": "mcp__xs_web__web_save", "arguments": {"url": "https://example.com/a.zip"}}}]}},
+                   {"type": "assistant", "session_id": "s-1", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": "蓝鲸七号"}]}},
+                   {"type": "result", "subtype": "success", "session_id": "s-1", "is_error": False, "terminal_reason": "completed", "result": "蓝鲸七号",
+                    "usage": {"input_tokens": 26536, "output_tokens": 1038, "cache_read_input_tokens": 23467, "total_tokens": 27574}, "permission_denials": []}):
+            b.on_event(ev, out, lambda kind, text: seen.append((kind, text)))
+        self.assertEqual(seen, [("tool", "读 p/note.txt"), ("tool", "运行 git status"), ("tool", "读网页 https://example.com"), ("text", "蓝鲸七号")], "它自己内部用的工具和思考过程不往步骤里写；外挂的工具把套着的那一层拆开")
+        self.assertEqual((out.ok, out.text, out.session, out.tokens_in, out.tokens_out), (True, "蓝鲸七号", "s-1", 26536, 1038), "它的 input_tokens 已经含了缓存命中的，不再加一遍")
+        bad = Result(False, status="error")
+        b.on_event({"type": "result", "subtype": "error_during_execution", "session_id": "s-2", "is_error": True, "error": {"message": "No auth type is selected. Please configure an auth type"}}, bad, lambda *_: None)
+        self.assertEqual((bad.ok, bad.status, "No auth type" in bad.error), (False, "auth", True), "没选过登录方式：算没登录")
+
+    def test_login_state_only_looks_at_whether_a_login_was_chosen(self):
+        home = self.tmp / "qwen-home"
+        home.mkdir()
+        with mock.patch.dict(os.environ, {"QWEN_HOME": str(home)}):
+            self.assertIs(self.body().login_state(), False, "连设置文件都没有")
+            (home / "settings.json").write_text(json.dumps({"env": {"SOME_KEY": "不该被读出来"}, "security": {"auth": {}}}), encoding="utf-8")
+            self.assertIs(self.body().login_state(), False)
+            (home / "settings.json").write_text(json.dumps({"security": {"auth": {"selectedType": "openai"}}}), encoding="utf-8")
+            self.assertIs(self.body().login_state(), True)
+            (home / "settings.json").write_text("{坏的", encoding="utf-8")
+            self.assertIsNone(self.body().login_state(), "读不懂就说查不到，不乱猜")
+        self.assertIs(self.body(command=["x"]).login_state(), True, "替身总是登录着的")
+
+    def test_each_family_gets_its_own_models_and_the_key_is_never_read(self):
+        from tribody import models
+        self.login(self.PLAN + ["qwen3.8-max"])
+        got = models.catalog(self.app.config.get())
+        self.assertEqual(([m["id"] for m in got["qwen"]], [m["id"] for m in got["glm"]], [m["id"] for m in got["deepseek"]]),
+                         (["qwen3.8-max", "qwen3.8-flash", "minimax-m3"], ["glm-5.3"], ["deepseek-v4-pro-0813", "deepseek-v4.1-flash"]), "各归各家；没人认领的归千问；重复的只留一个")
+        self.assertEqual(got["kimi"], [], "这份登录里没有 Kimi 的型号")
+        self.assertNotIn("sk-不该出现", json.dumps(got, ensure_ascii=False))
+        (self.qwen_home / "settings.json").write_text("{坏的", encoding="utf-8")
+        self.assertEqual(bodies_mod.qwen_models("glm"), [])
+
+    def test_borrowed_members_use_only_their_own_models(self):
+        """智谱和 DeepSeek 借千问的命令行：型号每次都明说是自己的；登录里没有它的型号就不跑，免得千问拿自己的默认型号顶上。"""
+        glm, ds, qwen = bodies_mod.Glm({"idle_timeout_s": 30}), bodies_mod.DeepSeekHands({"idle_timeout_s": 30, "model": "deepseek-v4.1-flash"}), self.body()
+        self.assertEqual((glm.login_state(), qwen.login_state()), (False, False), "还没登录")
+        self.login(["qwen3.8-max"])
+        self.assertEqual((qwen.login_state(), glm.login_state(), ds.login_state()), (True, False, False), "千问登录了，但这份登录里没有别家的型号")
+        res = glm.run("你好", self.tmp, write=False, cancel=threading.Event(), progress=lambda *_: None, total_timeout=5, scratch=self.tmp / "s")
+        self.assertEqual((res.ok, res.status, "没有 智谱 的型号" in res.error), (False, "auth", True))
+        self.login()
+        self.assertEqual((glm.login_state(), ds.login_state()), (True, True))
+        model = lambda b, given="": (lambda a: a[a.index("--model") + 1])(b.args(False, given, None, None))
+        self.assertEqual((model(qwen), model(glm), model(ds, ds.cfg["model"])), ("qwen3.8-max", "glm-5.3", "deepseek-v4.1-flash"), "没另选时用自己那一家的第一个")
+        self.assertNotIn("--model", bodies_mod.Glm({"command": ["x"]}).args(False, "", None, None), "替身不管型号")
+
+    def test_each_member_keeps_its_sessions_and_memory_to_itself(self):
+        """共用一个命令行的几家，各用各的文件夹存会话和记忆；同一家在不同项目里也分开。"""
+        cfg = self.app.config.get()
+        homes = {(name, ws): self.eng._member(name, cfg, ws).home for name in ("qwen", "glm", "deepseek") for ws in ("D:/项目甲", "D:/项目乙", "")}
+        self.assertEqual(len(set(homes.values())), 9, "三家乘三个项目，九个各不相同的文件夹")
+        self.assertEqual(self.eng._member("glm", cfg, "d:/项目甲").home, homes[("glm", "D:/项目甲")], "同一家同一个项目，每次都是同一个文件夹，才接得上之前的会话")
+        self.assertTrue(all(str(h).startswith(str(self.eng.data / "members")) for h in homes.values()), "都在星枢自己的数据目录里，不碰用户平时用千问留下的东西")
+        body = self.eng._member("glm", cfg, "D:/项目甲")
+        self.assertEqual(body.env()["QWEN_RUNTIME_DIR"], str(body.home))
+        self.assertTrue(body.home.is_dir())
+        self.assertNotIn("QWEN_RUNTIME_DIR", self.body().env(), "没指定文件夹的（查状态、列型号时）不设")
+
+    def test_its_own_auto_memory_is_switched_off(self):
+        """千问的命令行每答完一轮会再调一次模型整理长期记忆，调完才退出：多等、多花额度。星枢另给它一份设置把这个关掉，不动用户自己的设置。"""
+        cfg = self.app.config.get()
+        body, nowhere = self.eng._member("kimi", cfg, "D:/项目甲"), str(self.qwen_home / "没有这个文件.json")
+        with mock.patch.dict(os.environ, {"QWEN_CODE_SYSTEM_SETTINGS_PATH": nowhere}):
+            path = Path(body.env()["QWEN_CODE_SYSTEM_SETTINGS_PATH"])
+            self.assertEqual((path.parent, json.loads(path.read_text(encoding="utf-8"))), (body.home, {"memory": {"enableManagedAutoMemory": False, "enableManagedAutoDream": False}}))
+            self.assertFalse((self.qwen_home / "settings.json").exists(), "用户自己的千问设置没有被碰")
+            path.write_text(json.dumps({"memory": {"enableManagedAutoMemory": False, "enableManagedAutoDream": False}, "$version": 4}, indent=2), encoding="utf-8")  # 千问读过以后会自己补一个版本号
+            kept = path.read_text(encoding="utf-8")
+            body.env()
+            self.assertEqual(path.read_text(encoding="utf-8"), kept, "内容没变就不重写")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("QWEN_CODE_SYSTEM_SETTINGS_PATH", None)
+            self.assertNotIn("QWEN_CODE_SYSTEM_SETTINGS_PATH", self.body().env(), "没指定文件夹的（查状态、列型号时）不设")
+        theirs = self.qwen_home / "公司配的.json"
+        theirs.write_text(json.dumps({"proxy": "http://代理", "memory": {"enableTeamMemory": True, "enableManagedAutoMemory": True}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"QWEN_CODE_SYSTEM_SETTINGS_PATH": str(theirs)}):
+            mixed = json.loads(Path(body.env()["QWEN_CODE_SYSTEM_SETTINGS_PATH"]).read_text(encoding="utf-8"))
+            self.assertEqual(mixed, {"proxy": "http://代理", "memory": {"enableTeamMemory": True, "enableManagedAutoMemory": False, "enableManagedAutoDream": False}}, "电脑上本来有系统级设置的：带上它的内容，只改这两项")
+            theirs.write_text("{ // 带注释，读不懂\n}", encoding="utf-8")
+            self.assertEqual(body.env()["QWEN_CODE_SYSTEM_SETTINGS_PATH"], str(theirs), "读不懂就不碰，照原样用它的")
+
+    def test_one_quota_for_the_whole_plan(self):
+        gov = self.app.gov
+        self.app.config.update({"bodies": {b: {"enabled": True} for b in ("qwen", "glm", "deepseek")}})
+        for b in ("qwen", "glm", "deepseek"):
+            gov._state[b].update(installed=True, login=True)
+        gov.begin("glm")
+        gov.end("glm", "answer", "", Result(False, status="quota", error="quota"))
+        self.assertEqual([gov.blocked(b)[0] for b in ("glm", "qwen", "deepseek")], ["cooling"] * 3, "一家把额度用完，共用这份额度的一起歇")
+        self.assertIn("和 智谱 是同一份", gov.blocked("qwen")[1])
+        self.assertIsNone(gov.blocked("gpt"), "别的成员不受影响")
+        gov.begin("qwen")
+        gov.end("qwen", "answer", "", Result(True, text="好"))
+        self.assertEqual([gov.blocked(b) for b in ("glm", "qwen", "deepseek")], [None] * 3, "有一家又干成了，一起解除")
+        gov._state["glm"]["login"] = False
+        self.assertEqual(gov.blocked("glm"), ("login", "千问的命令行里还没有它的型号"))
+        with self.assertRaisesRegex(ValueError, "到 千问 那一行"):
+            self.app.setup.start("glm", "login")
+
+    def test_a_member_with_its_own_key_has_its_own_quota(self):
+        """Kimi 借千问的命令行，但 key 是她自己的：额度单独算。DeepSeek 两种来路都有时，默认用自己 key 的那个，花的是自己的余额。"""
+        from tribody import models
+        self.login(own=[("kimi-k3", "KIMI_API_KEY"), ("moonshot-v1-128k", "KIMI_API_KEY"), ("deepseek-v4-pro", "DEEPSEEK_API_KEY")])
+        self.assertEqual((bodies_mod.qwen_models("kimi"), bodies_mod.qwen_wallet("kimi"), bodies_mod.qwen_plan_key()), (["kimi-k3", "moonshot-v1-128k"], "KIMI_API_KEY", "PLAN_API_KEY"))
+        self.assertEqual(bodies_mod.qwen_models("deepseek"), ["deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4.1-flash"], "自己 key 的排最前，没另选时默认用它")
+        got = models.catalog(self.app.config.get())
+        self.assertEqual([m["label"] for m in got["deepseek"]], ["deepseek-v4-pro（它自己的 key）", "deepseek-v4-pro-0813（千问的套餐）", "deepseek-v4.1-flash（千问的套餐）"], "两种来路都有时标出花的是哪一份")
+        self.assertEqual(([m["label"] for m in got["kimi"]], [m["label"] for m in got["glm"]]), (["kimi-k3", "moonshot-v1-128k"], ["glm-5.3"]), "只有一种来路的不用标")
+        self.assertNotIn("sk-", json.dumps(got, ensure_ascii=False))
+        self.assertEqual((sorted(bodies_mod.wallet_mates("qwen")), bodies_mod.wallet_mates("kimi"), bodies_mod.wallet_mates("deepseek")), (["glm"], [], []), "用同一个 key 的才算同一份额度")
+        gov = self.app.gov
+        self.app.config.update({"bodies": {b: {"enabled": True} for b in ("qwen", "glm", "deepseek", "kimi")}})
+        for b in ("qwen", "glm", "deepseek", "kimi"):
+            gov._state[b].update(installed=True, login=True)
+        gov.begin("qwen")
+        gov.end("qwen", "answer", "", Result(False, status="quota", error="quota"))
+        self.assertEqual([bool(gov.blocked(b)) for b in ("qwen", "glm", "deepseek", "kimi")], [True, True, False, False], "千问的套餐用完了：套餐里的智谱一起歇；花自己余额的 DeepSeek 和 Kimi 照常")
+        self.assertEqual(bodies_mod.Kimi({"idle_timeout_s": 30}).args(False, "", None, None)[bodies_mod.Kimi({"idle_timeout_s": 30}).args(False, "", None, None).index("--model") + 1], "kimi-k3")
+
+    def test_without_the_settings_kimi_still_counts_as_its_own_wallet(self):
+        self.assertEqual((sorted(bodies_mod.wallet_mates("qwen")), bodies_mod.wallet_mates("kimi")), (["deepseek", "glm"], []), "查不到设置时按登记表：套餐三家一份，Kimi 自己一份")
+        self.assertEqual(prompts.mentions("@Kimi 看看，@月之暗面 也看"), ["kimi"])
+
+    def test_borrowed_members_work_through_the_whole_flow_as_separate_members(self):
+        self.app.config.update({"bodies": {b: {"enabled": True} for b in ("qwen", "glm", "deepseek")}, "roles": {"build": ["glm", "claude"]},
+                                "workflow": {"review_panel": ["deepseek", "qwen"]}})
+        self.assertEqual(prompts.mentions("@智谱 看看，@GLM 再看，@DeepSeek 也看，@深度求索 一样"), ["glm", "deepseek"])
+        run = self.wait(self.eng.create("auto", "@DeepSeek 这个项目有什么用", str(self.repo))["id"], "idle")
+        self.assertEqual([s["body"] for s in run["steps"] if s["role"] in ("host", "answer")], ["deepseek"])
+        run = self.wait(self.build(), "ready")
+        self.assertEqual({s["body"] for s in run["steps"] if s["role"] == "build"}, {"glm"})
+        self.assertEqual({s["title"]: s["body"] for s in run["steps"] if s["role"] == "review" and s["title"] in ("逻辑审查", "需求审查")}, {"逻辑审查": "deepseek", "需求审查": "qwen"})
+        self.assertEqual(run["verdict"], "pass", "三家虽然共用一个命令行，算的是不同的厂家：别家审过就算独立审查")
+        self.assertEqual(set(self.eng.get(run["id"])["sessions"]) - {"glm", "deepseek", "qwen", "claude", "gpt", "gemini"}, set())
+
+    def test_finds_the_real_program_behind_the_installers_cmd(self):
+        root = self.tmp / "qwen-code"
+        for rel in ("bin/qwen.cmd", "qwen-code/node/node.exe", "qwen-code/lib/cli-entry.js"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("", encoding="utf-8")
+        self.assertEqual(self.body(bin=str(root / "bin/qwen.cmd")).command(), [str(root / "qwen-code/node/node.exe"), str(root / "qwen-code/lib/cli-entry.js")], "直接启动它自带的 node，不经 .cmd 转手")
+        (root / "qwen-code/node/node.exe").unlink()
+        self.assertEqual(self.body(bin=str(root / "bin/qwen.cmd")).command(), [str(root / "bin/qwen.cmd")], "找不到就照原样启动")
+
+    def test_it_works_through_the_whole_flow_once_enabled(self):
+        self.app.config.update({"bodies": {"qwen": {"enabled": True}}, "roles": {"build": ["qwen", "claude"]}, "workflow": {"review_panel": ["gpt", "qwen"], "max_rounds": 0}})
+        self.assertEqual(prompts.mentions("@千问 看看，@通义千问 再看，@qwen 也看"), ["qwen"])
+        run = self.wait(self.eng.create("auto", "@千问 这个项目有什么用", str(self.repo))["id"], "idle")
+        self.assertEqual([s["body"] for s in run["steps"] if s["role"] in ("host", "answer")], ["qwen"])
+        run = self.wait(self.build(), "ready")
+        self.assertEqual([s["body"] for s in run["steps"] if s["role"] == "build"], ["qwen"])
+        self.assertEqual({s["title"] for s in run["steps"] if s["role"] == "review"}, {"逻辑审查", "需求审查"})
 
 
 class Host(Base):
@@ -2988,7 +3323,7 @@ class Router(Base):
         rid = self.build()
         self.wait(rid, "ready")
         self.assertFalse((self.repo / "bill.py").exists())
-        calls = lambda: sum(self.app.store.calls_since(b, 0) for b in BODIES)
+        calls = lambda: sum(self.app.store.calls_since(b, 0) for b in BODIES if b != "deepseek")  # DeepSeek 那一次判断不算“叫模型干活”
         self.eng.send(rid, "auto", "应用了会怎样")  # DeepSeek 说不是：照常交给模型去答，项目不动
         run = self.wait(rid, "ready")
         self.assertEqual((len(asked), run["turns"][-1]["mode"], (self.repo / "bill.py").exists()), (1, "solo", False))
@@ -3025,7 +3360,7 @@ class Router(Base):
         self.reply, self.say = reply, "none"
         rid = self.build()
         tree = Path(self.wait(rid, "ready")["tree"])
-        calls = lambda: sum(self.app.store.calls_since(b, 0) for b in BODIES)
+        calls = lambda: sum(self.app.store.calls_since(b, 0) for b in BODIES if b != "deepseek")  # DeepSeek 那一次判断不算“叫模型干活”
         self.eng.send(rid, "auto", "不要注释")  # DeepSeek 说都不是：照常交给模型，改动还在
         run = self.wait(rid, "ready")
         self.assertEqual((run["turns"][-1]["mode"], [t["outcome"] for t in run["turns"] if t["changed"]], tree.is_dir()), ("solo", [None], True))

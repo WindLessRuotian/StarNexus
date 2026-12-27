@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .bodies import make
+from .bodies import CLASSES, Qwen, _qwen_catalog, make, qwen_models, qwen_plan_key
 
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 # Claude Code 没有列模型的命令，这里是 2026-12 的在用型号；设置里可以手填别的。
@@ -30,6 +30,13 @@ def _codex() -> list[dict[str, Any]]:
                 for m in items if m.get("visibility") == "list"]
     except (OSError, ValueError, KeyError, TypeError):
         return []
+
+
+def _qwen(name: str) -> list[dict[str, Any]]:
+    """走千问命令行的那几家各自能用哪些型号（登录方式不同，能用的也不同：有的套餐里除了千问，还带 DeepSeek 和智谱，各归各家）。"""
+    mine, catalog, plan = qwen_models(name), _qwen_catalog(), qwen_plan_key()
+    mixed = len({catalog.get(m) == plan for m in mine}) > 1  # 同一家既有套餐里带的型号，又有用它自己的 key 加进来的：标出来花的是哪一份
+    return [{"id": m, "label": f"{m}（{'千问的套餐' if catalog.get(m) == plan else '它自己的 key'}）" if mixed else m, "efforts": []} for m in mine]
 
 
 def by_slug(config: dict[str, Any], body: str) -> bool:
@@ -56,6 +63,9 @@ def _agy(config: dict[str, Any], prefix: str = "gemini-") -> list[dict[str, Any]
 def catalog(config: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     own = _agy(config, "claude-") if by_slug(config, "claude") else [{"id": i, "label": n, "efforts": EFFORTS} for i, n in CLAUDE]
     out = {"claude": own, "gpt": _codex(), "gemini": _agy(config)}
+    for name in config["bodies"]:
+        # 走千问命令行的几家从千问的设置里读；别的后来登记的成员还没有读型号列表的办法，先只列它现在用的那个，别的让用户自己填
+        out.setdefault(name, _qwen(name) if issubclass(CLASSES.get(name, object), Qwen) else [])
     for name, items in out.items():
         current = split_effort(config["bodies"][name]["model"])[0] if by_slug(config, name) else config["bodies"][name]["model"]
         if current and not any(m["id"] == current for m in items):

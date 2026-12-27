@@ -10,8 +10,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from . import members
+from .members import BODIES  # 成员的名单在 members.py 里登记；这里拿到的是同一个列表
+
 ROOT = Path(__file__).resolve().parent.parent
-BODIES = ("claude", "gpt", "gemini")
 FROZEN = bool(getattr(sys, "frozen", False))  # 打包成 exe 后为真
 
 
@@ -140,12 +142,31 @@ DEFAULTS: dict[str, Any] = {
     "app": {"close": "quit", "works": ""},
     # 用户登记的插件（MCP 服务）：名字 → 启动命令和几个开关。密钥不在这里，另外加密存放。见 plugins.py。
     "plugins": {},
+    # 用户自己存的分工方案：名字 → 每个角色谁来、按什么顺序（见下面的 lineup_of）。自带的两个模板不存在这里，见 templates()。
+    "lineups": {},
     # 默认不把 API key 传给 CLI，避免绕过订阅、悄悄按量计费。
     "pass_api_keys": False,
     # 安装版每 6 小时看一次有没有新版本。
     "update_check": True,
     "projects": {},
 }
+
+# 每一家在设置里都要有的那几项。后来登记的成员没写全的，用这里的补上。
+BODY_BASE: dict[str, Any] = {"enabled": True, "bin": "", "model": "", "light_model": "", "saver_model": "", "effort": "", "reserve_pct": 10, "cap_5h": 0,
+                             "idle_timeout_s": 900, "context_tokens": 0, "allow_commands": False, "good": "", "bad": ""}
+_ORIGINAL = set(DEFAULTS["bodies"])  # 最早的三家：默认值直接写在上面
+
+
+def _roster() -> None:
+    """成员名单变了：后来登记的成员在默认设置里补上它那一份，注销了的拿掉。分工的默认顺位不动，新成员要用户自己拖进星座。"""
+    for name in [n for n in DEFAULTS["bodies"] if n not in _ORIGINAL and n not in members.MEMBERS]:
+        del DEFAULTS["bodies"][name]
+    for name, member in members.MEMBERS.items():
+        if name not in DEFAULTS["bodies"]:
+            DEFAULTS["bodies"][name] = {**BODY_BASE, **copy.deepcopy(member.defaults)}
+
+
+members.watch(_roster)
 
 # 顾问策略：订阅的 Claude 用不了、改借 Gemini（反重力）自带的那份 Claude 额度时用。策略参考 TriBody-Agents：Gemini 做中枢，GPT 执行，Claude 只在关键处请教。
 # 以前这是单独的一个“顾问版”，现在并进来了，由 workflow.claude_from 和检测结果决定用不用（见 server.App.strategy）。
@@ -158,6 +179,49 @@ ADVISOR: dict[str, Any] = {
 }
 # 两种策略各存各的那几项：在常规策略下调的分工顺序，不影响顾问策略的；反过来也一样。别的设置两边共用。
 SPLIT = (("roles",), ("bodies", "claude"), ("workflow", "planners"), ("workflow", "review_panel"), ("workflow", "advisor"))
+
+
+# —— 分工方案 —— 一套方案只管“每个角色谁来、按什么顺序”和跟着角色走的两个开关；模型、额度、超时这些不在里面。
+TEMPLATES = ("标准", "顾问")
+MAX_LINEUPS = 12
+
+
+def lineup_of(cfg: dict[str, Any]) -> dict[str, Any]:
+    """从一份完整的设置里取出分工方案那一部分。"""
+    flow = cfg["workflow"]
+    return copy.deepcopy({"roles": cfg["roles"], "planners": flow["planners"], "review_panel": flow["review_panel"], "advisor": flow["advisor"],
+                          "use_scout": flow["use_scout"], "dual_plan": flow["dual_plan"]})
+
+
+def templates() -> dict[str, dict[str, Any]]:
+    """自带的两个模板：平常那套，和 Claude 借 Gemini 自带额度时的那套。它们跟着程序的默认值走，不能改。"""
+    return {"标准": lineup_of(DEFAULTS), "顾问": lineup_of(_merge(DEFAULTS, ADVISOR))}
+
+
+def clean_lineups(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        raise ValueError("分工方案的格式不对")
+    if len(value) > MAX_LINEUPS:
+        raise ValueError(f"分工方案最多存 {MAX_LINEUPS} 套")
+    out = {}
+    for name, item in value.items():
+        if not isinstance(name, str) or not name.strip() or len(name) > 20 or name != name.strip():
+            raise ValueError("方案的名字要 1 到 20 个字，前后不能有空格")
+        if name in TEMPLATES:
+            raise ValueError(f"“{name}”是自带模板的名字，换一个")
+        if not isinstance(item, dict) or not isinstance(item.get("roles"), dict):
+            raise ValueError(f"方案“{name}”的格式不对")
+        chains = {role: item["roles"].get(role) for role in DEFAULTS["roles"]} | {k: item.get(k) for k in ("planners", "review_panel")}
+        for role, chain in chains.items():
+            if not isinstance(chain, list) or any(b not in BODIES for b in chain) or len(set(chain)) != len(chain):
+                raise ValueError(f"方案“{name}”里的 {role} 只能填 {', '.join(BODIES)}，而且不能重复")
+        if not chains["host"] or not chains["build"] or not chains["review_panel"]:
+            raise ValueError(f"方案“{name}”里主持、动手、审查都至少要有一家")
+        if item.get("advisor") not in ("", *BODIES) or not isinstance(item.get("use_scout"), bool) or not isinstance(item.get("dual_plan"), bool):
+            raise ValueError(f"方案“{name}”的格式不对")
+        out[name] = {"roles": {role: list(chains[role]) for role in DEFAULTS["roles"]}, "planners": list(chains["planners"]), "review_panel": list(chains["review_panel"]),
+                     "advisor": item["advisor"], "use_scout": item["use_scout"], "dual_plan": item["dual_plan"]}
+    return out
 
 
 def _at(data: dict, path: tuple[str, ...]) -> Any:
@@ -272,11 +336,12 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
     cfg["browser"]["sites"] = clean_sites(cfg["browser"]["sites"])
     from .plugins import clean as clean_plugins
     cfg["plugins"] = clean_plugins(cfg["plugins"])
+    cfg["lineups"] = clean_lineups(cfg["lineups"])
     flow = cfg["workflow"]
     if cfg["bodies"]["claude"]["via"] not in ("cli", "agy"):
         raise ValueError("Claude 的来源只能是 cli 或 agy")
     if flow["advisor"] not in ("", *BODIES):
-        raise ValueError("顾问只能填三家之一")
+        raise ValueError(f"顾问只能填 {', '.join(BODIES)} 之一，或者留空")
     if flow["claude_from"] not in ("auto", "cli", "agy"):
         raise ValueError("Claude 用哪份额度只能选 auto、cli 或 agy")
     if flow["flow"] not in ("host", "route"):
@@ -299,6 +364,14 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("把杂活交给 DeepSeek 必须是开或关")
     flow["step_timeout_s"] = _int(flow["step_timeout_s"], 10, 86400, "单步超时")
     flow["check_timeout_s"] = _int(flow["check_timeout_s"], 5, 86400, "检查超时")
+    return cfg
+
+
+def _staffed(cfg: dict[str, Any]) -> dict[str, Any]:
+    """用户改设置时才查：必选的角色不能空着。读旧设置时不查，免得以前存下的东西让程序起不来。"""
+    for chain, label in ((cfg["roles"]["build"], "动手"), (cfg["workflow"]["review_panel"], "审查")):
+        if not chain:
+            raise ValueError(f"“{label}”至少要有一家")
     return cfg
 
 
@@ -351,7 +424,7 @@ class Config:
         if unknown:
             raise ValueError(f"未知配置项：{', '.join(sorted(unknown))}")
         with self._lock:
-            return self._write(validate(_merge(self._data, patch)))
+            return self._write(_staffed(validate(_merge(self._data, patch))))
 
     def replace(self, key: str, value: Any) -> dict[str, Any]:
         """把某一项整份换掉。合并只会添和改，删东西要用这个。"""
@@ -359,6 +432,18 @@ class Config:
             raise ValueError(f"未知配置项：{key}")
         with self._lock:
             return self._write(validate({**copy.deepcopy(self._data), key: value}))
+
+    def save_lineup(self, name: str, lineup: dict[str, Any] | None) -> dict[str, Any]:
+        """存一套分工方案（同名的覆盖）；lineup 是 None 就删掉。"""
+        with self._lock:
+            saved = copy.deepcopy(self._data["lineups"])
+            if lineup is None:
+                if name not in saved:
+                    raise KeyError(name)
+                del saved[name]
+            else:
+                saved[name] = lineup
+            return self._write(validate({**copy.deepcopy(self._data), "lineups": saved}))
 
     def _write(self, new: dict[str, Any]) -> dict[str, Any]:
         saved = _changes(DEFAULTS, new)

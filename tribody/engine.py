@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -20,6 +21,7 @@ from . import gitops, intent, models, preview, prompts
 from .bodies import IMAGES, LABELS, Body, Result, make
 from .browser import Browser
 from .config import FROZEN, Config, data_dir, validate
+from .members import MEMBERS
 from .governor import Governor
 from .documents import Library, keep
 from .notes import Notes
@@ -418,6 +420,19 @@ class Engine:
                 raise Stop("现在没有在进行的任务")
             self._cancel[run_id].set()
             self._decide[run_id].put(("cancel", ""))
+
+    def _member(self, name: str, cfg: dict[str, Any], workspace: str = "") -> Body:
+        """要让这一家干活时用它：除了照设置把它造出来，还给它指一个自己的文件夹。
+        有的命令行会自己存会话记录和长期记忆。几家共用同一个命令行时（千问、DeepSeek、智谱），各用各的文件夹，才互相看不到对方的对话和记忆；
+        再按项目分开，一个项目里记下的东西就不会带到另一个项目里去。用不用这个文件夹由各家的接法自己定。"""
+        body = make(name, cfg)
+        body.home = self.data / "members" / name / hashlib.sha1((workspace or "").lower().encode("utf-8")).hexdigest()[:12]
+        return body
+
+    def _synths(self) -> list[str]:
+        """谁来综合。“综合”空着时由主持人兼任（不算顾问）。"""
+        cfg = self.config.get()
+        return cfg["roles"]["synth"] or [b for b in cfg["roles"]["host"] if b != cfg["workflow"]["advisor"]]
 
     def forget_sessions(self, body: str) -> None:
         """这一家换了来路（比如 Claude 从订阅换成 Gemini 自带的那份），以前的会话接不上了：都作废，下次带着对话内容重新开。"""
@@ -821,7 +836,7 @@ class Engine:
         if len(text) > 20:
             step["body"] = "deepseek"
         else:
-            res = self._ask(run, step, "compact", self._spread(self.config.get()["roles"]["synth"]), prompts.compact(source), empty)
+            res = self._ask(run, step, "compact", self._spread(self._synths()), prompts.compact(source), empty)
             text = res.text.strip() if res else ""
         how = "model" if len(text) > 20 else "plain"
         if how == "plain":  # 没人能写摘要，就只留每一轮的开头，总比丢掉强
@@ -889,7 +904,7 @@ class Engine:
                     self.gov.begin(name)
                     res = Result(False, status="error", error="未完成")
                     try:
-                        res = make(name, cfg).run(prompt, empty, write=False, cancel=self._quit, progress=lambda *_: None,
+                        res = self._member(name, cfg, workspace).run(prompt, empty, write=False, cancel=self._quit, progress=lambda *_: None,
                                                   total_timeout=300, scratch=self.data / "tmp")
                     finally:
                         self.gov.end(name, "note", run_id, res)
@@ -942,7 +957,7 @@ class Engine:
                 models.quick(cfg, name)
             elif self._cheap(turn, role, name, strong):
                 models.thrift(cfg, name)
-            body: Body = make(name, cfg)
+            body: Body = self._member(name, cfg, run["workspace"])
             files = [Path(f["path"]) for t in run["turns"] for f in t["files"]] + [Path(s["path"]) for s in shots or []]
             body.folders = list(dict.fromkeys(p.parent for p in files if p.is_file()))
             # 用过技能包里的技能：它的文件夹也放行，说明书里提到的参考资料和脚本都在那儿
@@ -1224,7 +1239,7 @@ class Engine:
             holder = next((t for t in reversed(run["turns"][:-1]) if t["changed"] and not t["outcome"]), None)
             pending = bool(holder and run.get("tree") and Path(run["tree"]).is_dir())
             before = [clean(t["text"])[:120] for t in run["turns"][:-1]][-2:]
-        text = re.sub(r"@\s*(Claude|GPT|Gemini)", "", turn["text"], flags=re.I).strip(" ，,：:")
+        text = prompts.unmention(turn["text"]).strip(" ，,：:")
         if not pending or turn["files"] or not text or len(text) > 60:
             return False
         do, why = None, ""
@@ -1386,13 +1401,14 @@ class Engine:
         planners = [b for b in self.config.get()["workflow"]["planners"] if self.gov.level(b)]
         if opts["dual_plan"] and planners and not simple:
             cut.append(f"{'、'.join(LABELS[b] for b in planners)} 额度偏低，只出一版方案，不再两家各写一版。")
-        if opts["use_scout"] and self.gov.level(roles["scout"][0]) and not simple:
-            cut.append(f"{LABELS[roles['scout'][0]]} 额度偏低，跳过侦察，由规划者自己看代码。")
+        scout = roles["scout"][:1]  # “侦察”空着就是不要这一步
+        if opts["use_scout"] and scout and self.gov.level(scout[0]) and not simple:
+            cut.append(f"{LABELS[scout[0]]} 额度偏低，跳过侦察，由规划者自己看代码。")
         self._saving(run, cut)
 
         scouting = ""
         listing = gitops.git(tree, "ls-files").splitlines()
-        if opts["use_scout"] and not simple and listing and not self.gov.level(roles["scout"][0]):  # 空项目没什么可侦察的
+        if opts["use_scout"] and scout and not simple and listing and not self.gov.level(scout[0]):  # 空项目没什么可侦察的
             step = self._step(run, "scout", "侦察")
             res = self._ask(run, step, "scout", roles["scout"], prompts.with_history(prompts.scout(task, "\n".join(listing[:300])), history), cwd)
             gitops.restore(tree, base)
@@ -1604,6 +1620,7 @@ class Engine:
         commit = gitops.head(tree)
         diff, result = gitops.diff_text(tree, run["base"]), f"{checks['why']}\n{checks['output'][-2000:]}" if checks else ""
         panel = list(dict.fromkeys(cfg["workflow"]["review_panel"]))
+        place = {b: i for i, b in enumerate(panel)}  # 审查席上第几位：检查重点跟着席位走，有人这次歇着也不改别人的重点
         writer = run["builder"]
         # 审查不能没有，但额度偏低的那席先歇着；都偏低就只留额度最多的一席。
         able = [b for b in panel if b != writer and not self.gov.blocked(b)]
@@ -1612,13 +1629,13 @@ class Engine:
         if rest and fit:
             self._saving(run, [f"{'、'.join(LABELS[b] for b in rest)} 额度偏低，这次由 {'、'.join(LABELS[b] for b in fit)} 审查。"])
             panel = fit
-        viewer = "gemini" if "gemini" in panel else next(iter(panel), "")  # 看图的那一席
+        viewer = next((b for b in panel if MEMBERS[b].eyes), next(iter(panel), ""))  # 看图的那一席：席上有擅长看图的就归它，没有就第一席
         live = self._live(run, [f["file"] for f in run["changed"]])
         others = sorted((b for b in cfg["roles"]["review"] if b not in panel), key=lambda b: b == writer)
 
         def one(seat: str) -> dict[str, Any] | None:
             # 每一席有固定的检查重点；坐席的人缺席或正好是主笔，就换名单外的人按同样的重点审。
-            title, focus = prompts.FOCUS[seat]
+            title, focus = prompts.focus(place[seat])
             name = f"最后审查 · {title.removesuffix('审查')}" if final else title + (f"（第 {attempt + 1} 轮）" if attempt else "")
             step = self._step(run, "review", name)
             seen = shots if seat == viewer else None
@@ -1632,7 +1649,7 @@ class Engine:
             self._end(run, step, "done", str(res.data.get("summary", "")), res.data)
             return step
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, len(panel))) as pool:
             done = [s for s in pool.map(one, panel) if s]
         gitops.restore(tree, commit)
         return done
@@ -1651,14 +1668,16 @@ class Engine:
         cwd, question = self._cwd(run), self._task(turn)
         advisor = self.config.get()["workflow"]["advisor"]  # 顾问的额度金贵，不占会审的席位
         host = lead[0] if lead else None
+        # 没点名时谁该到场：启用了的成员，加上最早的那几家（它们用不了时也列出来说明为什么缺席）。可选的成员没启用，就当它不在名单上。
+        cast = [b for b in LABELS if self.config.get()["bodies"][b]["enabled"] or not MEMBERS[b].optional]
         if named:
             pool = [b for b in named if b in LABELS]
         elif host:
-            pool = [b for b in LABELS if b not in (advisor, host)]
+            pool = [b for b in cast if b not in (advisor, host)]
             if len([b for b in pool if not self.gov.blocked(b)]) < 2:
                 pool.append(host)
         else:
-            pool = [b for b in LABELS if b != advisor]
+            pool = [b for b in cast if b != advisor]
         seats = [b for b in pool if not self.gov.blocked(b)]
         fit = [b for b in seats if self.gov.level(b) < 2]
         if len(fit) >= 2:  # 够两家就能会审，快到底的歇着
@@ -1682,7 +1701,7 @@ class Engine:
             self._end(run, step, "done" if res else "skipped", res.text if res else "这一席缺席。")
             return (name, res.text) if res else None
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, len(fit))) as pool:
             got = [a for a in pool.map(one, fit) if a]
         self._guard_tree(run)
         if not got:
@@ -1698,7 +1717,7 @@ class Engine:
             turn.update(verdict="alone", result=got[0][1], lead=got[0][0])
             return
         step = self._step(run, "synth", "综合")
-        res = self._ask(run, step, "synth", lead or [*([turn["options"]["body"]] if turn["options"]["chosen"] else []), *self._spread(self.config.get()["roles"]["synth"])],
+        res = self._ask(run, step, "synth", lead or [*([turn["options"]["body"]] if turn["options"]["chosen"] else []), *self._spread(self._synths())],
                         prompts.synth(question, [(tag, text) for tag, (_, text) in tagged]), cwd)
         if not res:
             raise Stop("没有人能做综合，各自的回答仍可查看。" + self._why(step))
@@ -1740,7 +1759,7 @@ class Engine:
         self.gov.begin(name)
         res = Result(False, status="error", error="未完成")
         try:
-            res = make(name, self.config.get()).run("[TRIBODY:ping]\n只回复两个字母：OK", folder, write=False, light=True,
+            res = self._member(name, self.config.get()).run("[TRIBODY:ping]\n只回复两个字母：OK", folder, write=False, light=True,
                                                     cancel=threading.Event(), progress=lambda *_: None, total_timeout=180, scratch=self.data / "tmp")
         finally:
             self.gov.end(name, "test", "", res)

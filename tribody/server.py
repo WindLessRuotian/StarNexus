@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import __version__, desktop, gitops, load, models, preview, shots
 from .bodies import IMAGES, make
 from .browser import Refused
-from .config import BODIES, FROZEN, ROOT, Config
+from .config import BODIES, FROZEN, ROOT, Config, templates
 from .engine import LIVE, Engine, Stop
 from .governor import Governor
 from .update import Updater
@@ -139,12 +139,15 @@ class App:
         return not self.closing and time.monotonic() - self._seen < 45 or self.busy()
 
     def state(self) -> dict[str, Any]:
+        everyone = self.gov.view()
+        # bodies：在班的成员，界面上数“几家齐全、缺谁”看的是它。可选的成员没启用时不算在班，免得没装它的人天天看到“缺一家”。
+        # members：登记表里的全部，配置里要靠它把没启用的那几家也列出来，才有地方去启用。
         return {"rev": self.store.rev, "demo": self.demo, "edition": self.edition, "version": __version__, "claude": self.claude_from(),
                 "paths": {"data": str(self.engine.data), "works": str(self.engine.works), "works_default": str(self.engine._works)},
-                "config": self.config.get(), "bodies": self.gov.view(), "setup": self.setup.view(), "update": self.updater.view(), "runs": self.engine.summaries(),
+                "config": self.config.get(), "bodies": [b for b in everyone if not (b["optional"] and b["state"] == "off")], "members": everyone, "setup": self.setup.view(), "update": self.updater.view(), "runs": self.engine.summaries(),
                 "models": self.store.kv_get("models") or {}, "skills": self.engine.skills.all(),
                 "browser": {"jobs": self.engine.browser.pending()},  # 等桌面窗口去网页上做的动作
-                "plugins": self.engine.plugins.view(), "packs": self.engine.packs.all(),
+                "plugins": self.engine.plugins.view(), "packs": self.engine.packs.all(), "templates": templates(),
                 "deepseek": {"key": self.engine.deepseek.has_key(), "note": self.engine.deepseek.note,
                              "balance": self.engine.deepseek.balance, "balance_at": self.engine.deepseek.balance_at}}
 
@@ -320,8 +323,14 @@ class App:
                                  enabled=body.get("enabled") if isinstance(body.get("enabled"), bool) else None,
                                  build=body.get("build") if isinstance(body.get("build"), bool) else None, ask=body.get("ask") if isinstance(body.get("ask"), str) else None)
             return self.state()
+        if path == ["lineups"]:  # 分工方案：存一套（同名覆盖）或删一套。换用哪一套是改分工本身，走下面的 config
+            name = str(body.get("name", "")).strip()
+            self.config.save_lineup(name, None if body.get("delete") is True else body.get("lineup"))
+            self.store.bump()
+            return self.state()
         if path == ["config"]:
             body.pop("plugins", None)  # 插件能启动程序，只走上面那个专门的入口
+            body.pop("lineups", None)  # 存下的分工方案只走上面那个入口：这里是合并，删不掉东西，页面上的旧副本还会把删掉的带回来
             if any("command" in b for b in (body.get("bodies") or {}).values() if isinstance(b, dict)):
                 raise ValueError("不支持修改 command")
             before = self.config.get()["workflow"]["claude_from"]

@@ -17,7 +17,15 @@ export const SETUP = [
   { m: 0.0015, a: 1.6, e: 0.07, inc: 8 * DEG, node: 2.2, peri: 4.0, M: 2.6 },
   { m: 0.001, a: 2.6, e: 0.05, inc: 5 * DEG, node: 4.4, peri: 0.4, M: 1.4 },
   { m: 0, a: 2.05, e: 0.4, inc: 22 * DEG, node: 1.2, peri: 2.9, M: 1.0 },
+  // 后来加入的成员（千问、智谱……）：也当作质量为 0 的小天体。它们不拉别人，三颗行星的轨道和原来一模一样，不会被搅乱；
+  // 自己只受太阳的引力，走的是严格的椭圆，永远不会被甩出去。四条轨道留给四位，各在不同的远近和倾角上，免得叠在一起。
+  { m: 0, a: 2.3, e: 0.12, inc: 13 * DEG, node: 3.4, peri: 1.9, M: 4.2 },
+  { m: 0, a: 1.3, e: 0.14, inc: 15 * DEG, node: 5.3, peri: 3.1, M: 0.7 },
+  { m: 0, a: 1.9, e: 0.2, inc: 19 * DEG, node: 0.2, peri: 5.0, M: 3.0 },
+  { m: 0, a: 2.8, e: 0.05, inc: 10 * DEG, node: 2.9, peri: 2.2, M: 5.5 },
 ];
+// 后来加入的成员各占哪一条轨道。没列在这里的，按先后占剩下的。
+const SLOTS = { qwen: 5, glm: 6, kimi: 7 };
 const EDGE = 3.0; // 画面要装下的最远距离
 // 长相：半径（以最内侧轨道的半长轴为 1）、自转轴倾角和朝向、自转快慢（每个时间单位转多少弧度）。
 // 自转各不相同：气态的那颗最快，太阳最慢。style：0 岩石，1 气态带光环，2 海洋。
@@ -27,6 +35,11 @@ const LOOK = [
   { size: 0.195, tilt: 27, lean: 2.6, spin: 4.1, style: 1 },
   { size: 0.18, tilt: 23, lean: 4.4, spin: 1.5, style: 2 },
   { size: 0.07, tilt: 0, lean: 0, spin: 1.2 },
+  // 后来加入的成员：比三颗行星小一圈的小行星体
+  { size: 0.12, tilt: 18, lean: 3.3, spin: 1.9, style: 2 },
+  { size: 0.115, tilt: 31, lean: 5.2, spin: 2.7, style: 0 },
+  { size: 0.12, tilt: 12, lean: 1.6, spin: 1.3, style: 2 },
+  { size: 0.115, tilt: 24, lean: 0.7, spin: 2.2, style: 0 },
 ].map((x) => ({ ...x, axis: [Math.sin(x.tilt * DEG) * Math.cos(x.lean), Math.cos(x.tilt * DEG), Math.sin(x.tilt * DEG) * Math.sin(x.lean)] }));
 
 // 轨道六要素 → 位置和速度。先解开普勒方程求出此刻走到椭圆的哪里。
@@ -258,8 +271,11 @@ export function sky(canvas, { full, pick }) {
     }
 
     const sun = sim.r[0], ps = put(sun), busyAny = data.live.length > 0, most = Math.max(1, ...data.bodies.map((b) => b.calls_5h || 0)), rs = LOOK[0].size * U * ps.k;
-    const planets = data.bodies.filter((b) => b.id !== "deepseek").slice(0, 3), rock = data.bodies.find((b) => b.id === "deepseek");
-    const at = [...planets.map((b, n) => [b, n + 1]), ...(rock ? [[rock, 4]] : [])].map(([b, i]) => {
+    const others = data.bodies.filter((b) => b.id !== "deepseek"), planets = others.slice(0, 3), rock = data.bodies.find((b) => b.id === "deepseek");
+    // 第四位起是后来加入的成员：各占一条留好的轨道（见 SLOTS），占满了的就不画
+    const free = [5, 6, 7, 8].filter((i) => !others.slice(3).some((b) => SLOTS[b.id] === i));
+    const extras = others.slice(3).map((b) => [b, SLOTS[b.id] ?? free.shift()]).filter(([, i]) => i);
+    const at = [...planets.map((b, n) => [b, n + 1]), ...(rock ? [[rock, 4]] : []), ...extras].map(([b, i]) => {
       const p = put(sim.r[i]), to = [ps.c[0] - p.c[0], ps.c[1] - p.c[1], ps.c[2] - p.c[2]], len = Math.hypot(...to) || 1; // 从它指向太阳的方向，用来算哪一面被照亮
       return { b, i, p, c: v(`--${b.id}`), light: to.map((x) => x / len), lit: 0.5 + (0.5 * to[2]) / len, on: b.state === "ready", busy: data.live.some((x) => x.body === b.id),
         r: LOOK[i].size * (i === 4 ? 1 : 0.82 + 0.36 * Math.sqrt((b.calls_5h || 0) / most)) * U * p.k };
@@ -271,7 +287,7 @@ export function sky(canvas, { full, pick }) {
     for (const x of at) {
       const el = toElements(sim.r[x.i].map((n, k) => n - sun[k]), sim.v[x.i].map((n, k) => n - sim.v[0][k]), 1 + sim.m[x.i]), b = el.a * Math.sqrt(1 - el.e * el.e);
       path(Array.from({ length: 97 }, (_, n) => { const E = (n / 96) * 6.283, m = el.a * (Math.cos(E) - el.e), q = b * Math.sin(E); return put(sun.map((s, k) => s + m * el.p[k] + q * el.q[k])); }));
-      ctx.strokeStyle = x.c; ctx.lineWidth = 1; ctx.globalAlpha = (full ? 0.34 : 0.26) * (x.on ? 1 : 0.5); ctx.setLineDash(x.i === 4 ? [3, 5] : []); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle = x.c; ctx.lineWidth = 1; ctx.globalAlpha = (full ? 0.34 : 0.26) * (x.on ? 1 : 0.5); ctx.setLineDash(x.i >= 4 ? [3, 5] : []); ctx.stroke(); ctx.setLineDash([]); // 小天体的轨道画成虚线，和三颗行星的分开
       const tail = [...tails[x.i].map(put), x.p]; ctx.lineCap = "round";
       for (let n = 1; n < tail.length; n++) { ctx.globalAlpha = (n / tail.length) ** 1.6 * 0.9 * (x.on ? 1 : 0.4); ctx.lineWidth = (0.6 + (2.4 * n) / tail.length) * (full ? 1 : 0.85); ctx.beginPath(); ctx.moveTo(tail[n - 1].x, tail[n - 1].y); ctx.lineTo(tail[n].x, tail[n].y); ctx.stroke(); }
       if (full && Math.abs(sim.r[x.i][1]) > 0.04) { // 离开黄道面时，拉一根线落到面上，看得出高低
@@ -331,7 +347,7 @@ export function sky(canvas, { full, pick }) {
     if (full) { // 名字最后写，免得被别的球盖住；两颗星挨得近时，后一个名字挪到球的上方
       const taken = []; ctx.textAlign = "center";
       for (const x of at) {
-        const { b, p } = x, r = x.r * (LOOK[x.i].style === 1 ? 1.35 : 1), say = data.says[b.id]; ctx.font = `600 ${x.i === 4 ? 12.5 : 14}px Bahnschrift,"Microsoft YaHei UI",sans-serif`;
+        const { b, p } = x, r = x.r * (LOOK[x.i].style === 1 ? 1.35 : 1), say = data.says[b.id]; ctx.font = `600 ${x.i >= 4 ? 12.5 : 14}px Bahnschrift,"Microsoft YaHei UI",sans-serif`;
         const half = Math.max(ctx.measureText(b.label).width, say ? say.length * 12.5 : 0) / 2 + 6, tall = say ? 38 : 20, hit = (y) => taken.some((o) => Math.abs(o.x - p.x) < o.half + half && y < o.y + o.tall && o.y < y + tall);
         let top = p.y + r + 5; if (hit(top)) top = p.y - r - tall - 3;
         taken.push({ x: p.x, y: top, half, tall }); ctx.globalAlpha = x.on ? 1 : 0.5; ctx.fillStyle = ink; ctx.fillText(b.label, p.x, top + 14);

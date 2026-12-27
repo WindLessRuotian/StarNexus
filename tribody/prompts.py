@@ -6,6 +6,8 @@ import json
 import re
 from typing import Any
 
+from . import members
+
 MAX_DIFF = 120_000
 
 
@@ -24,16 +26,24 @@ PLAN_SCHEMA = _obj({
 })
 MERGED_SCHEMA = _obj({**PLAN_SCHEMA["properties"], "differences": _LIST})
 
-# 按各家特长分的审查重点：(步骤名, 要求)
-FOCUS = {
-    "gpt": ("逻辑审查", "你主攻逻辑：沿着每条分支走一遍，找算错、边界值、空值、异常路径、并发、数据丢失和安全问题。"),
-    "gemini": ("需求审查", "你主攻完整性：通读改动涉及的整个项目，逐条对照需求和验收条件，找漏做、做错方向、"
-                         "没跟着改的调用处、与现有约定不一致的地方；涉及界面时检查文案和交互。"),
-    "claude": ("整体审查", "你从整体上检查：需求是否满足、逻辑是否正确、改动是否过大、是否破坏现有行为。"),
-}
+# 审查的重点跟着席位走，不跟着模型走：审查席上第几位，就按第几条来审。(步骤名, 要求)
+# 默认的排法是 GPT、Gemini，所以默认情况下还是 GPT 查逻辑、Gemini 查需求。
+SEATS = (
+    ("逻辑审查", "你主攻逻辑：沿着每条分支走一遍，找算错、边界值、空值、异常路径、并发、数据丢失和安全问题。"),
+    ("需求审查", "你主攻完整性：通读改动涉及的整个项目，逐条对照需求和验收条件，找漏做、做错方向、"
+              "没跟着改的调用处、与现有约定不一致的地方；涉及界面时检查文案和交互。"),
+    ("整体审查", "你从整体上检查：需求是否满足、逻辑是否正确、改动是否过大、是否破坏现有行为。"),
+)
+
+
+def focus(seat: int) -> tuple[str, str]:
+    """审查席上第 seat 位（从 0 数）的检查重点。第四位起都看整体，步骤名带上是第几席，免得重名。"""
+    return SEATS[seat] if seat < len(SEATS) else (f"整体审查（第 {seat + 1} 席）", SEATS[-1][1])
+
+
 ROUTE_SCHEMA = _obj({
     "action": {"type": "string", "enum": ["open", "chat", "council", "build", "browse"]},
-    "target": _STR, "who": {"type": "string", "enum": ["claude", "gpt", "gemini"]}, "size": {"type": "string", "enum": ["light", "normal"]}, "reason": _STR,
+    "target": _STR, "who": {"type": "string", "enum": list(members.BODIES)}, "size": {"type": "string", "enum": ["light", "normal"]}, "reason": _STR,
 })
 REVIEW_SCHEMA = _obj({
     "verdict": {"type": "string", "enum": ["pass", "changes"]},
@@ -335,29 +345,44 @@ def review(task: str, plan_data: dict | None, diff: str, checks: str, history: s
 
 
 # —— 主持人 ——
-# 各家擅长什么，主持人据此决定要不要把一件事交给别家。
-FORTE = {"gpt": "数学、逻辑推理、查漏洞、挑错", "gemini": "看图片，通读长文档、多份文件或整个项目",
-         "claude": "写代码和长篇写作。它的额度要留给协作开发，除非用户点了它的名，否则不要交给它"}
-
-
+# 各家擅长什么，主持人据此决定要不要把一件事交给别家。每一家的那一句写在成员登记表里。
 def forte(name: str, body: dict[str, Any]) -> str:
-    """主持人看的“这一家擅长什么”。用户在配置里填了就用他填的（擅长，加上不适合），两样都没填才用上面这几句。"""
+    """主持人看的“这一家擅长什么”。用户在配置里填了就用他填的（擅长，加上不适合），两样都没填才用登记表里的那一句。"""
     good, bad = str(body.get("good") or "").strip(), str(body.get("bad") or "").strip()
     if not good and not bad:
-        return FORTE[name]
+        return members.MEMBERS[name].forte
     return "。".join(x for x in (good.rstrip("。"), f"不适合：{bad.rstrip('。')}" if bad else "") if x)
-# 主持人要交给别的做法时，在回答最后写的那一行。写法是固定的，星枢按字面认。
-_ORDER = re.compile(r"^[ \t>*`]*【\s*星枢\s*[:：]\s*(会审|协作开发(?:\s*[·・•.\-]\s*简单)?|操作浏览器|打开|交给\s*(Claude|GPT|Gemini))\s*】[ \t*`]*(.*)", re.I | re.M | re.S)
 
 
-# 点名：@Claude、@GPT、@Gemini。主持人写在回答最后单独一行，是把事情交给被点的；用户写在话里任何位置，是直接指定谁来看。
-_WHO = re.compile(r"(?<![A-Za-z0-9._%+\-])@\s*(Claude|GPT|Gemini)(?![A-Za-z0-9_]|\.[A-Za-z])", re.I)  # 邮箱地址里的 @ 不算
-_AT = re.compile(r"^[ \t>*`]*((?:@\s*(?:Claude|GPT|Gemini)(?![A-Za-z0-9_])[ \t,，、和与及*`]*)+)[:：]?[ \t]*(.*)", re.I | re.M | re.S)
+# 下面三条规则里都要写上各家的名字，所以跟着成员名单走：名单一变就重编（见最后的 members.watch）。
+# _ORDER：主持人要交给别的做法时，在回答最后写的那一行。写法是固定的，星枢按字面认。
+# 点名（@Claude、@GPT、@Gemini……）：主持人写在回答最后单独一行，是把事情交给被点的；用户写在话里任何位置，是直接指定谁来看。
+# _WHO 认话里任何位置的点名（邮箱地址里的 @ 不算），_AT 认单独一行、以点名开头的。
+_ORDER = _WHO = _AT = re.compile("")
+_NAMES: dict[str, str] = {}  # 点名时写的名字（小写）→ 成员的 id
+
+
+def _roster() -> None:
+    global _ORDER, _WHO, _AT, _NAMES
+    _NAMES = members.spoken()
+    who = "|".join(re.escape(n) for n in sorted(_NAMES, key=len, reverse=True)) or "(?!)"  # 长的排前面，免得一个名字是另一个的开头时认短了
+    _ORDER = re.compile(rf"^[ \t>*`]*【\s*星枢\s*[:：]\s*(会审|协作开发(?:\s*[·・•.\-]\s*简单)?|操作浏览器|打开|交给\s*({who}))\s*】[ \t*`]*(.*)", re.I | re.M | re.S)
+    _WHO = re.compile(rf"(?<![A-Za-z0-9._%+\-])@\s*({who})(?![A-Za-z0-9_]|\.[A-Za-z])", re.I)
+    _AT = re.compile(rf"^[ \t>*`]*((?:@\s*(?:{who})(?![A-Za-z0-9_])[ \t,，、和与及*`]*)+)[:：]?[ \t]*(.*)", re.I | re.M | re.S)
+    ROUTE_SCHEMA["properties"]["who"]["enum"][:] = members.BODIES
+
+
+members.watch(_roster)
 
 
 def mentions(text: str) -> list[str]:
     """话里 @ 了哪几家，按出现的先后，不重复。"""
-    return list(dict.fromkeys(m.lower() for m in _WHO.findall(text or "")))
+    return list(dict.fromkeys(_NAMES[m.lower()] for m in _WHO.findall(text or "")))
+
+
+def unmention(text: str) -> str:
+    """把话里的点名去掉，只留下说的内容。"""
+    return _WHO.sub("", text or "")
 
 
 def host(question: str, workspace: bool, pages: list[str], pending: bool, others: list[tuple[str, str]], seats: list[str] | None = None,
@@ -447,7 +472,7 @@ def handoff(text: str) -> tuple[str, dict[str, Any] | None]:
                                            "simple": False, "task": at[2].strip("`* \t\r\n")}
     if not found:
         return text.strip(), None
-    kind, who, task = found[1], (found[2] or "").lower(), found[3].strip("`* \t\r\n")
+    kind, who, task = found[1], _NAMES.get((found[2] or "").lower(), ""), found[3].strip("`* \t\r\n")
     do = "build" if kind.startswith("协作开发") else {"会审": "council", "操作浏览器": "browse", "打开": "open"}.get(kind, "delegate")
     return text[:found.start()].strip(), {"do": do, "who": who, "seats": [], "simple": "简单" in kind, "task": task}
 

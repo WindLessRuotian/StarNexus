@@ -3,7 +3,9 @@ import { filesPanel } from "/files.js";
 import { sky, IDS } from "/sky.js";
 
 const TOKEN = document.querySelector("meta[name=token]").content;
-const NAMES = { claude: "Claude", gpt: "GPT", gemini: "Gemini", deepseek: "DeepSeek" };
+// 各家给人看的名字。成员名单在后台的成员登记表里，跟着状态一起传过来；这里写着的几个只是状态还没到时先用的。
+// S.bodies 是在班的成员（数“几家齐全”看它）；S.members 是登记表里的全部，包括可选而没启用的。
+const NAMES = new Proxy({ claude: "Claude", gpt: "GPT", gemini: "Gemini", deepseek: "DeepSeek" }, { get: (base, id) => S?.members?.find((b) => b.id === id)?.label || base[id] });
 const EFFORT = { low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
 // 做法由系统判断，这里只用来在对话里标出这一轮走了哪条路。
 const MODES = { council: "三方会审", build: "协作开发" };
@@ -17,12 +19,7 @@ const VERDICT = {
 };
 const OUTCOME = { applied: "已应用到项目，还没有提交 git", branched: "已存为分支", discarded: "已丢弃" };
 const SEV = { blocker: "必须改", major: "重要", minor: "次要" };
-const TOOLS = {
-  git: ["Git", "用来隔离和撤销改动。安装时 Windows 会问你要不要允许，点“是”。"],
-  claude: ["Claude", "用你的 Claude 订阅账号登录。"],
-  gpt: ["GPT", "用你的 ChatGPT 账号登录。"],
-  gemini: ["Gemini", "用你的 Google 账号登录。"],
-};
+const GIT_TIP = "用来隔离和撤销改动。安装时 Windows 会问你要不要允许，点“是”。"; // 各家模型那一句（用什么账号登录）在成员登记表里，跟着配置向导的状态传过来
 
 let S = null, run = null, seen = 0;           // 服务端状态、当前对话、已显示的版本
 let route = { page: "new" };
@@ -159,7 +156,7 @@ function stateText(b) {
 function account() {
   const away = S.bodies.filter((b) => b.state !== "ready"), pct = S.bodies.map(left).filter((x) => x !== null), low = pct.length ? Math.min(...pct) : 100;
   $("account").replaceChildren(h("span", { className: "dots" }, stars().map((b) => h("i", { className: `dot ${b.id} ${b.state === "ready" ? "" : "off"}` }))),
-    h("span", { className: "grow" }, away.length === 3 ? "三家都没就绪" : away.length ? `缺 ${away.map((b) => b.label).join("、")}` : `${stars().length} 家齐全`), icon("down", 14),
+    h("span", { className: "grow" }, away.length === S.bodies.length ? "各家都没就绪" : away.length ? `缺 ${away.map((b) => b.label).join("、")}` : `${stars().length} 家齐全`), icon("down", 14),
     pct.length > 0 && h("i", { className: "ring", style: `--p:${low}%`, title: `最紧的一家还剩 ${low}%` }));
   $("account").onclick = (e) => menu(e.currentTarget, [...S.bodies.map((b) => h("div", { className: b.id, style: "padding:5px 10px" },
     h("div", { className: "row" }, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("span", { className: "grow" }, b.label), h("span", { className: "soft small" }, stateText(b))),
@@ -448,7 +445,7 @@ function say(who, does, meta, body, { busy = false, cls = "", extra = null, fold
   const fit = () => { const top = bubble.scrollTop; bubble.classList.add("shut"); const tall = bubble.scrollHeight > bubble.clientHeight + 6; bubble.classList.toggle("shut", !bubble.classList.contains("open")); more.hidden = !tall; bubble.scrollTop = top; };
   // 四家用图片头像（来源和许可见 web/avatars/README.md）；图片不在或者加载不出来，就退回字母。
   // 星枢自己（检查、截图、点名这些）用的是它自己的形象 host.jpg。
-  const face = NAMES[who] || who === "host" ? h("img", { src: `/avatars/${who}.jpg`, alt: "", draggable: false, onerror: (e) => e.target.replaceWith(FACE[who]) }) : FACE[who];
+  const face = NAMES[who] || who === "host" ? h("img", { src: `/avatars/${who}.jpg`, alt: "", draggable: false, onerror: (e) => FACE[who] && e.target.replaceWith(FACE[who]) }) : FACE[who]; // 后来登记的成员没有现成的字母，交给最底下那个画色块的去换
   // since：这一步是什么时候开始的。还在跑的时候，名字旁边每秒更新一次已经用了多久，看得出它是在干活还是卡住了。
   const node = Object.assign(h("div", { className: `msg ${who} ${cls}` }, h("div", { className: "face", "aria-hidden": "true" }, face),
     h("div", { className: "said" }, h("div", { className: "meta" }, h("b", {}, NAMES[who] || "星枢"), does && h("span", { className: "does" }, does), meta && h("span", { className: "small soft" }, meta),
@@ -889,8 +886,10 @@ async function drawDiff(host) {
 // —— 其他页面 ——
 // 四家放在一起看。DeepSeek 没有剩余额度的说法，用余额代替。
 function stars() {
-  const d = S.deepseek, on = d.key && S.config.workflow.router === "deepseek";
-  return [...S.bodies, ...(d.key ? [{ id: "deepseek", label: "DeepSeek", state: on && !d.note ? "ready" : "off", reason: d.note || "没有启用", calls_5h: d.calls_5h || 0, busy: 0, quota: [] }] : [])];
+  // DeepSeek 有两面：靠 key 做预检和杂活；千问的登录里带它的型号、又启用了的话，还能动手干活（那一面是个正经的成员，在 S.bodies 里）。两面合成一颗星。
+  const d = S.deepseek, on = d.key && S.config.workflow.router === "deepseek", hands = S.bodies.find((b) => b.id === "deepseek"), pre = on && !d.note;
+  const star = hands ? { ...hands, state: pre ? "ready" : hands.state } : d.key ? { id: "deepseek", label: "DeepSeek", state: pre ? "ready" : "off", reason: d.note || "没有启用", calls_5h: d.calls_5h || 0, busy: 0, quota: [] } : null;
+  return [...S.bodies.filter((b) => b.id !== "deepseek"), ...(star ? [star] : [])];
 }
 const IDEAS = [["做一个番茄钟网页，能开始、暂停、重置", "做东西"], ["帮我打开 B 站", "看网页"], ["你们三家讨论一下：个人博客用什么搭最省心", "会审"], ["/讲明白 什么是向量数据库", "提问"]];
 function drawHome() {
@@ -900,7 +899,7 @@ function drawHome() {
   box.replaceChildren(
     col("试试这样说", IDEAS.map(([text, tag]) => h("button", { className: "idea", onclick: () => { const b = document.querySelector(".composer textarea"); b.value = text; b.dispatchEvent(new Event("input")); b.focus(); } }, h("span", { className: "grow" }, text), h("small", {}, tag)))),
     col("接着做", recent.length ? recent.map((r) => h("button", { className: "idea", onclick: () => open(r.id) }, h("span", { className: "grow" }, r.title), h("small", {}, { running: "进行中", ready: "等你处理", waiting_plan: "等你确认" }[r.status] || day(r.updated)))) : h("p", { className: "soft small" }, "还没有对话。")),
-    col("四家状态", stars().map((b) => { const n = b.id === "deepseek" ? null : left(b); return h("div", { className: `stat ${b.id}` }, h("span", {}, b.label), h("div", { className: "meter" }, h("i", { style: `width:${n ?? (b.state === "ready" ? 100 : 0)}%` })), h("small", {}, n !== null ? `${n}%` : b.id === "deepseek" && S.deepseek.balance.length ? money(S.deepseek) : b.state === "ready" ? "可用" : b.reason)); })));
+    col("各家状态", stars().map((b) => { const n = b.id === "deepseek" ? null : left(b); return h("div", { className: `stat ${b.id}` }, h("span", {}, b.label), h("div", { className: "meter" }, h("i", { style: `width:${n ?? (b.state === "ready" ? 100 : 0)}%` })), h("small", {}, n !== null ? `${n}%` : b.id === "deepseek" && S.deepseek.balance.length ? money(S.deepseek) : b.state === "ready" ? "可用" : b.reason)); })));
   paintHome ||= sky(canvas, { full: false });
   paintHome({ bodies: stars(), live: S.bodies.filter((b) => b.busy).map((b) => ({ body: b.id })), says: {} });
 }
@@ -912,16 +911,13 @@ function ask1() {
   const all = [...HELLOS, ...timed, ...timed].filter((x) => x !== asked);
   return (asked = all[Math.floor(Math.random() * all.length)]);
 }
-let homeSeen = false; // 这次打开星枢以来进过首页没有：立绘滑进来、星枢娘钻出来、问话冒出来，只在第一次演；以后每次回首页都直接站好
+let homeSeen = false; // 这次打开星枢以来进过首页没有：星枢娘钻出来、问话冒出来，只在第一次演；以后每次回首页都直接站好
 function newPage() {
   if (homeSeen) document.documentElement.dataset.met = "1";
   homeSeen = true;
   dock = composer("new");
-  const cast = h("div", { className: "cast", "aria-hidden": "true" }, ["claude", "gpt", "gemini", "deepseek"].map((who, i) => h("img", { className: `stand s${i}`, src: `/avatars/stand-${who}.png`, alt: "", draggable: false, onerror: (e) => e.target.remove() })));
-  // 鼠标在首页上移动时，告诉立绘它在哪（-1 到 1），样式里据此把立绘错开一点；系统设了“减少动态效果”就不动。
-  const lean = (x, y) => { cast.style.setProperty("--px", x.toFixed(3)); cast.style.setProperty("--py", y.toFixed(3)); };
-  const follow = (e) => { if (matchMedia("(prefers-reduced-motion: reduce)").matches) return; const box = e.currentTarget.getBoundingClientRect(); lean((e.clientX - box.left) / box.width * 2 - 1, (e.clientY - box.top) / box.height * 2 - 1); };
-  $("main").replaceChildren(head(""), h("div", { className: "home", onpointermove: follow, onpointerleave: () => lean(0, 0) }, canvas, cast, h("div", { className: "home-in" }, h("div", { className: "dock" }, h("div", { id: "lines" }), h("div", { className: "perch" }, h("div", { className: "greet" }, h("span", { className: "peek" }, h("img", { className: "mascot", src: "/avatars/bust-host.png", alt: "", draggable: false, onerror: (e) => e.target.parentElement.remove() })), h("h2", {}, ask1())), dock.el)), h("div", { id: "home-more" }))));
+  // 首页上只有星枢娘一位。各家的全身立绘不放在首页，在面板的大星图里点那颗星能看到。
+  $("main").replaceChildren(head(""), h("div", { className: "home" }, canvas, h("div", { className: "home-in" }, h("div", { className: "dock" }, h("div", { id: "lines" }), h("div", { className: "perch" }, h("div", { className: "greet" }, h("span", { className: "peek" }, h("img", { className: "mascot", src: "/avatars/bust-host.png", alt: "", draggable: false, onerror: (e) => e.target.parentElement.remove() })), h("h2", {}, ask1())), dock.el)), h("div", { id: "home-more" }))));
   run = null;
   drawLines(); drawPanel(); drawHome(); dock.focus();
 }
@@ -1059,17 +1055,18 @@ function pluginCards() {
 // —— 配置向导 ——
 const toolReady = (t) => t.installed && t.login === true;
 // 退出一家命令行的登录（换账号前用）。after：退完以后怎么重画。
-const CLI = { claude: "Claude Code", gpt: "Codex", gemini: "Antigravity（agy）" };
 const signOut = (id, after) => act(async () => {
-  const name = TOOLS[id][0];
-  if (!(await ask({ title: `退出 ${name} 的登录？`, text: `退出的是这台电脑上 ${CLI[id]} 命令行的登录，你在终端里直接用它也会变成未登录。退出后这一家暂时用不了，任务会改派给别家；再点“去登录”就能换一个账号。`, ok: "退出登录", danger: true }))) return;
+  const tool = S.setup.find((t) => t.id === id), name = tool.label;
+  if (!(await ask({ title: `退出 ${name} 的登录？`, text: `退出的是这台电脑上 ${tool.cli} 命令行的登录，你在终端里直接用它也会变成未登录。退出后这一家暂时用不了，任务会改派给别家；再点“去登录”就能换一个账号。`, ok: "退出登录", danger: true }))) return;
   try { S = await api(`setup/${id}/logout`, {}); toast(`${name} 已退出登录`); }
   catch (e) { S = await api("state"); throw e; }
   finally { after(); }
 });
 function setupPage() {
   const send = (t, action) => act(async () => { S = await api(`setup/${t.id}/${action}`, {}); setupPage(); });
-  const shared = S.config.bodies.claude.via === "agy", tools = S.setup, n = tools.filter(toolReady).length, d = S.deepseek, models = tools.filter((t) => t.id !== "git");
+  const shared = S.config.bodies.claude.via === "agy", tools = S.setup, must = tools.filter((t) => !t.optional), n = must.filter(toolReady).length, d = S.deepseek, models = tools.filter((t) => t.id !== "git");
+  const hands = tools.find((t) => t.id === "deepseek");
+  const enable = (t) => act(async () => { S = await api("config", { bodies: { [t.id]: { enabled: true } } }); toast(`${t.label} 已启用。到“配置”的“分工”页，把它拖进想让它干的角色里。`); setupPage(); });
   const finish = () => { localStorage.setupDone = 1; go("#/new"); };
   const key = act(async () => {
     const v = await ask({ title: "填写 DeepSeek 的 API key", text: "加密后只存在这台电脑上，填完后界面也看不到原文。保存后会用十几道题试一下，全对才启用。", ok: "保存并试一下", fields: [{ label: "API key", hint: "sk-…", secret: true }] });
@@ -1080,20 +1077,35 @@ function setupPage() {
     finally { S = await api("state"); if (route.page === "setup") setupPage(); }
   });
   const step = (t, i) => {
-    const [label, tip] = TOOLS[t.id], ok = toolReady(t), busy = t.phase, unknown = t.installed === null, title = label;
-    const text = busy === "install" ? "正在安装，一般要一两分钟……" : busy === "login" ? "已打开登录窗口，请在浏览器里登录" : ok ? "已就绪" : unknown ? "正在检查……" : !t.installed ? "没有安装" : "已安装，还没登录";
-    return h("section", { className: `card wiz ${t.id}${ok ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, ok ? icon("check", 16) : i + 1), h("h3", {}, title), h("span", { className: "soft small grow", role: "status" }, text),
-      busy ? h("button", { onclick: send(t, "cancel") }, "取消") : ok ? t.id !== "git" && h("button", { className: "plain", onclick: signOut(t.id, setupPage) }, "退出登录")
+    const label = t.label, tip = t.id === "git" ? GIT_TIP : t.account, ok = toolReady(t), busy = t.phase, unknown = t.installed === null, title = label;
+    // 有的命令行（千问）没有登录、退出的命令：登录是打开它自己的窗口在里面选；想换登录方式也是再打开那个窗口。
+    const own = t.id !== "git" && !t.can_logout, idle = t.optional && ok && !S.config.bodies[t.id].enabled;
+    if (t.shares) { // 借别家的命令行和登录的（千问登录里带的 DeepSeek、智谱）：没有自己的安装和登录，只说能不能用、要不要启用
+      const lender = tools.find((x) => x.id === t.shares), ready = lender && toolReady(lender);
+      return h("section", { className: `card wiz ${t.id}${ok ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, ok ? icon("check", 16) : i + 1), h("h3", {}, title), h("span", { className: "tag" }, "可选"),
+        h("span", { className: "soft small grow", role: "status" }, ok ? (idle ? "已就绪，还没启用" : "已就绪") : unknown ? "正在检查……" : ready ? (lender.phase === "login" ? `已打开 ${lender.cli} 的窗口，在里面输入 /auth 来加` : `${lender.label}的命令行里还没有它的型号`) : `要先把${lender?.label || ""}装好、登录好`),
+        idle && h("button", { className: "primary", onclick: enable(t) }, "启用"),
+        // 型号要在千问自己的窗口里加（/auth）。这个按钮只是替用户把那个窗口打开，key 由用户自己在里面粘贴。
+        !ok && ready && !lender.phase && h("button", { onclick: send(lender, "login") }, `打开${lender.label}的窗口`)),
+        !ok && h("p", { className: "small soft" }, tip, ready && lender.phase === "login" ? " 加好以后把那个黑色窗口关掉（或者在里面输入 /quit），这里就会更新。" : ""));
+    }
+    const text = busy === "install" ? "正在安装，一般要一两分钟……" : busy === "login" ? (own ? `已打开 ${t.cli} 的窗口，请在那里面登录` : "已打开登录窗口，请在浏览器里登录") : ok ? (idle ? "已就绪，还没启用" : "已就绪") : unknown ? "正在检查……" : !t.installed ? "没有安装" : "已安装，还没登录";
+    return h("section", { className: `card wiz ${t.id}${ok ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, ok ? icon("check", 16) : i + 1), h("h3", {}, title), t.optional && h("span", { className: "tag" }, "可选"), h("span", { className: "soft small grow", role: "status" }, text),
+      busy ? h("button", { onclick: send(t, "cancel") }, "取消") : ok ? [idle && h("button", { className: "primary", onclick: enable(t) }, "启用"),
+          t.id !== "git" && (own ? h("button", { className: "plain", onclick: send(t, "login") }, "换登录方式") : h("button", { className: "plain", onclick: signOut(t.id, setupPage) }, "退出登录"))]
         : !unknown && h("button", { className: "primary", onclick: send(t, t.installed ? "login" : "install") }, !t.installed ? "安装" : "去登录")),
-      !ok && h("p", { className: "small soft" }, tip, !t.installed && !unknown ? ` 来源：${t.source}` : ""),
+      (!ok || busy === "login") && h("p", { className: "small soft" }, tip, !t.installed && !unknown ? ` 来源：${t.source}` : ""),
       !ok && t.id === "claude" && h("p", { className: "small soft" }, "这一家不装也行：Gemini 登录后，星枢会自动借它自带的那份 Claude 额度（要付费的 Google AI Pro 才有），那时 Claude 只当顾问，由 Gemini 主持、GPT 写代码。"),
-      busy === "login" && h("p", { className: "setup small" }, "浏览器没有自动打开，或者网页给了你一串验证码，就看那个黑色窗口：里面有网址，验证码也粘贴在那里。"),
+      busy === "login" && h("p", { className: "setup small" }, own ? "登录方式选好以后，把那个黑色窗口关掉（或者在里面输入 /quit），这里就会更新。" : "浏览器没有自动打开，或者网页给了你一串验证码，就看那个黑色窗口：里面有网址，验证码也粘贴在那里。"),
       (busy === "install" || t.error) && t.log.length > 0 && h("pre", { className: "wizlog" }, t.log.join("\n")), t.error && h("p", { className: "small warn" }, t.error));
   };
-  page("配置向导", `点按钮就行，不用敲命令。登录在各家官网完成，星枢看不到你的密码。${n}/${tools.length} 项就绪。`, tools.map(step),
-    h("section", { className: `card wiz deepseek${d.key ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, d.key ? icon("check", 16) : tools.length + 1), h("h3", {}, "DeepSeek"), h("span", { className: "tag" }, "可选"), h("span", { className: "soft small grow" }, d.key ? "已填写" : "不填也能用"),
+  page("配置向导", `点按钮就行，不用敲命令。登录在各家官网完成，星枢看不到你的密码。${n}/${must.length} 项就绪。`, tools.filter((t) => t.id !== "deepseek").map(step), // DeepSeek 能动手的那一面并在下面它自己那一格里，不另起一行
+    h("section", { className: `card wiz deepseek${d.key ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, d.key ? icon("check", 16) : tools.filter((t) => t.id !== "deepseek").length + 1), h("h3", {}, "DeepSeek"), h("span", { className: "tag" }, "可选"), h("span", { className: "soft small grow" }, d.key ? "已填写" : "不填也能用"),
       !d.key && h("button", { onclick: act(() => api("open-url", { url: KEY_PAGE })) }, "获取 key"), !d.key && h("button", { onclick: key }, "填写 key")),
-      !d.key && h("p", { className: "small soft" }, `只用来更快地判断你想做什么。不填就由 ${shared ? "Gemini" : "Claude"} 判断，以后也能在“模型与技能”里填。`)),
+      !d.key && h("p", { className: "small soft" }, `只用来更快地判断你想做什么。不填就由 ${shared ? "Gemini" : "Claude"} 判断，以后也能在“模型与技能”里填。`),
+      // 它还有能动手的一面：千问的登录方式里带它的型号时，借千问的命令行干活，和上面的 key 是两回事
+      hands && h("div", { className: "row", style: "margin-top:8px" }, h("span", { className: "small soft grow" }, "让它也能动手（借千问的命令行，和 key 无关）：", toolReady(hands) ? (S.config.bodies.deepseek.enabled ? "已启用" : "可以用，还没启用") : "千问的命令行里还没有它的型号（千问的套餐里带的，或者在千问的窗口里 /auth 用它自己的 key 加的，都算）"),
+        toolReady(hands) && !S.config.bodies.deepseek.enabled && h("button", { onclick: enable(hands) }, "启用"))),
     h("div", { className: "row", style: "margin-top:20px" }, h("span", { className: "grow small soft" }, models.some(toolReady) ? "缺一两家也能用，任务会自动改派。" : "至少要有一家模型登录成功，才能开始。"),
       h("button", { onclick: act(async () => { S = await api("detect", {}); setupPage(); }) }, "重新检测"), h("button", { className: models.some(toolReady) ? "primary" : "", onclick: finish }, models.some(toolReady) ? "开始使用" : "以后再说")));
 }
@@ -1119,7 +1131,7 @@ function advice() {
   if (low.length) return ["warn", `${low.map((b) => `${b.label} 剩 ${left(b)}%`).join("、")}，正在省着用：少走步骤，小活换省的型号${low.some((b) => b.level === 2) ? "，大任务会先问你" : ""}。`];
   const tight = S.bodies.flatMap((b) => b.quota.map((q) => ({ b, q, x: burn(q) }))).filter(({ x }) => x && x.lasts < x.rest).sort((m, n) => m.x.lasts - n.x.lasts)[0];
   if (tight) return ["warn", `照现在的速度，${tight.b.label} 的${quotaName(tight.q.window)}额度大约 ${lasts(tight.x.lasts)}后用完，比重置早。大任务可以缓一缓。`];
-  return ["good", "三家都在，额度够用，按正常分工。"];
+  return ["good", "各家都在，额度够用，按正常分工。"];
 }
 function gauge(b, log) {
   const top = h("header", {}, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("h3", {}, b.label), h("span", { className: "grow small soft" }, b.id === "deepseek" ? (S.config.workflow.flow === "host" ? "预检难易" : "判断意图") : S.config.workflow.advisor === b.id ? `顾问 · ${modelName(b.id, current(b.id).model)}` : modelName(b.id, current(b.id).model)), h("span", { className: "small state" }, b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason));
@@ -1157,6 +1169,15 @@ const CAST = {
   gemini: { tag: "主持人", look: "蓝紫渐变长发的猫娘，深色短裙配紫色点缀。",
     good: ["能看图片", "一口气读完长文档、多份文件或整个项目", "文字表达好，额度也相对宽裕"],
     job: "你说的每句话先到她这里：简单的她自己答，要动手的交给协作开发，要多听几家意见的由她点名安排。动手前的侦察、操作内置浏览器、审查时核对需求有没有做到，也是她。" },
+  qwen: { tag: "可选成员", look: "蓝紫色长卷发，头戴小礼帽，白裙外披深蓝色披肩，衣边绣着金线。",
+    good: ["国内能直接用", "写代码、读项目都能做", "中文表达好"],
+    job: "她走的是千问的命令行，默认不在分工里。启用以后把她拖进“分工”页的星座，或者在话里点她的名，她才上场。" },
+  glm: { tag: "可选成员 · 借千问的命令行", look: "黑色长直发的阔耳狐娘，黑白两色的裙子，头上戴着眼罩，身后一条蓬松的大尾巴。",
+    good: ["写代码、读项目都能做", "适合当另一家来审查", "型号、会话都是她自己的，和千问互不相干"],
+    job: "千问的登录方式里带她的型号时才用得上。程序和额度借千问的；启用以后把她拖进“分工”页的星座，或者在话里点她的名。" },
+  kimi: { tag: "可选成员 · 借千问的命令行", look: "银白色长卷发，发尾泛着淡蓝，女仆头饰上别着月牙和三棱镜，深蓝色披肩上绣着乐谱和星星。",
+    good: ["长文档、长对话", "写代码、读项目都能做", "型号、会话都是她自己的；额度也是她自己的那一份"],
+    job: "要先在千问的窗口里把她加成“第三方供应商”，填 Kimi 开放平台的 key。启用以后把她拖进“分工”页的星座，或者在话里点她的名。" },
   deepseek: { tag: "预检员 · 那颗小行星", look: "蓝色长卷发的鲸鱼女仆，头上一对鲸鱼鳍。桌宠“大肥鱼”就是她的 Q 版。",
     good: ["快：一两秒就回话", "便宜：按量计费，一次几厘钱", "不读项目、不写代码，只做判断"],
     job: "每句话先过她一眼：这活是大是小，是不是接着让上一位回答的模型继续。她判断完，主持人才接手。" },
@@ -1197,7 +1218,7 @@ function meet(from) {
   const box = h("dialog", { className: "meet", "data-theme": "dark", onclose: () => box.remove(), oncancel: (e) => { e.preventDefault(); shut(); }, onclick: (e) => (e.target === box || e.target === stage) && shut() },
     stage, card, h("button", { className: "meet-x", onclick: shut, title: "Esc" }, icon("close", 16), "关闭"));
   const show = (id) => {
-    const who = CAST[id], b = stars().find((x) => x.id === id), flow = S.config.workflow, roles = S.config.roles, adv = flow.advisor === id, list = posts(id), others = ["host", ...stars().map((x) => x.id)];
+    const who = CAST[id] || { tag: "", look: "", good: [], job: "" }, b = stars().find((x) => x.id === id), flow = S.config.workflow, roles = S.config.roles, adv = flow.advisor === id, list = posts(id), others = ["host", ...stars().map((x) => x.id)];
     const tag = id === "host" || id === "deepseek" ? who.tag : adv ? "顾问" : flow.flow === "host" && roles.host?.[0] === id ? "主持人" : roles.build?.[0] === id ? "写代码的主力" : roles.review?.[0] === id || flow.review_panel?.[0] === id ? "查逻辑、挑错的那位" : flow.review_panel?.includes(id) ? "审查席上的一位" : "各岗位的替补";
     const now = !b ? "" : [id === "deepseek" ? (S.deepseek.balance.length ? `余额 ${money(S.deepseek)}` : "") : modelName(id, current(id).model), b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason, id !== "deepseek" && left(b) !== null ? `额度剩 ${left(b)}%` : ""].filter(Boolean).join(" · ");
     box.style.setProperty("--c", id === "host" ? "#35c2c4" : `var(--${id})`);
@@ -1211,7 +1232,7 @@ function meet(from) {
       (list.length > 0 || adv) && [h("h3", {}, "现在的排班（照你的设置）"), h("div", { className: "meet-posts" }, adv && h("span", { className: "first" }, "顾问"), list.map(([name, i]) => h("span", { className: i ? "" : "first" }, name, h("small", {}, i ? `第 ${i + 1} 顺位` : "首选")))),
         id !== "deepseek" && h("p", { className: "small soft" }, "首选的那位用不了（额度用完、卡住）时，按顺位换人。顺序在设置的“各步骤按顺序找人”里改。")],
       h("h3", {}, id === "host" ? "最近派出去的活" : "最近被分配的活"), jobs(id, () => box.close())),
-      h("footer", {}, others.map((x) => h("button", { className: x === id ? "on" : "", title: CAST[x].name || NAMES[x], "aria-label": CAST[x].name || NAMES[x], onclick: () => { if (x === id) return; flown = null; art.getAnimations().forEach((a) => a.cancel()); orb.hidden = true; show(x); } }, h("img", { src: `/avatars/${x}.jpg`, alt: "", draggable: false })))));
+      h("footer", {}, others.map((x) => h("button", { className: x === id ? "on" : "", title: CAST[x]?.name || NAMES[x], "aria-label": CAST[x]?.name || NAMES[x], onclick: () => { if (x === id) return; flown = null; art.getAnimations().forEach((a) => a.cancel()); orb.hidden = true; show(x); } }, h("img", { src: `/avatars/${x}.jpg`, alt: "", draggable: false })))));
   };
   // 把那颗球此刻的样子从星图上截下来，放在原地：飞起来的就是它
   const half = from.r * from.pad, at = skyCanvas.getBoundingClientRect(), k = skyCanvas.width / (at.width || 1);
@@ -1282,11 +1303,10 @@ let confWant = "";  // 从别处点进来、想直接看哪一页（"set" 配置
 const TIPS = new WeakMap();
 const tip = (el, text) => { if (text) TIPS.set(el, text); return el; };
 const SIZES = [["小", 160], ["中", 220], ["大", 300], ["特大", 400]];
-const CHAINS = ["claude,gemini,gpt", "claude,gpt,gemini", "gemini,claude,gpt", "gemini,gpt,claude", "gpt,claude,gemini", "gpt,gemini,claude", "gemini,gpt", "gpt,gemini", "gemini", "claude", "gpt"];
 function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场动画（保存后原地换一张新的时用）
-  const cfg = structuredClone(S.config), f = cfg.workflow, ids = [...S.bodies.map((b) => b.id), "deepseek"], shownFor = !!S.claude?.advising;
+  const cfg = structuredClone(S.config), f = cfg.workflow, ids = [...new Set([...S.members.map((b) => b.id), "deepseek"])], shownFor = !!S.claude?.advising;
   // 这一页只管“怎么干活”的那些；程序本身的设置（桌宠、关窗口、更新）、插件、项目记录不归它管，存的时候不带，免得把打开时的旧值写回去
-  const mine = () => { const { projects, plugins, pet, app, update_check, ...rest } = structuredClone(cfg); for (const b of Object.values(rest.bodies)) delete b.command; return rest; };
+  const mine = () => { const { projects, plugins, pet, app, update_check, lineups, ...rest } = structuredClone(cfg); for (const b of Object.values(rest.bodies)) delete b.command; return rest; };
   const was = JSON.stringify(mine()), dirty = () => JSON.stringify(mine()) !== was;
   const saveBtn = h("button", { className: "primary", disabled: true }, "保存"), hint = h("p", { className: "conf-hint" });
   const touched = () => { saveBtn.disabled = !dirty(); saveBtn.textContent = dirty() ? "保存改动" : "保存"; };
@@ -1294,18 +1314,16 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
   const sw = (o, k, label, text) => tip(h("label", { className: "sw" }, h("input", { type: "checkbox", checked: o[k], onchange: (e) => { o[k] = e.target.checked; touched(); } }), h("i"), h("span", {}, label)), text);
   const num = (o, k, label, text, unit = "") => tip(h("label", { className: "cfn" }, h("span", {}, label), h("input", { type: "number", min: 0, value: o[k], oninput: (e) => { if (Number.isFinite(e.target.valueAsNumber)) { o[k] = e.target.valueAsNumber; touched(); } } }), unit && h("em", {}, unit)), text);
   const one = (label, value, options, set, text) => tip(h("label", { className: "cfs" }, h("span", {}, label), h("select", { onchange: (e) => { set(e.target.value); touched(); } }, options.map(([v, l]) => h("option", { value: v, selected: v === value }, l)))), text);
-  const some = (label, get, set, text) => tip(h("div", { className: "cfc" }, h("span", {}, label), S.bodies.map((b) => h("button", { type: "button", className: `${b.id}${get().includes(b.id) ? " on" : ""}`, "aria-pressed": String(get().includes(b.id)), onclick: (e) => {
-    set(S.bodies.map((x) => x.id).filter((id) => (id === b.id ? !get().includes(id) : get().includes(id)))); e.currentTarget.classList.toggle("on", get().includes(b.id)); e.currentTarget.setAttribute("aria-pressed", String(get().includes(b.id))); touched(); } }, b.label))), text);
 
   // —— 模型框：一次看一家，左右切换 ——
   const stage = h("div", { className: "slide-box" }), dots = h("div", { className: "slide-dots" }), who = h("div", { className: "slide-who" });
-  const body = (id) => S.bodies.find((b) => b.id === id);
+  const body = (id) => S.members.find((b) => b.id === id);
   const said = (id) => (id === "deepseek" ? (!S.deepseek.key ? "没有填 key" : S.deepseek.note || (S.config.workflow.router === "deepseek" ? "已启用" : "没有启用")) : stateText(body(id)));
   const ready = (id) => (id === "deepseek" ? S.deepseek.key && !S.deepseek.note && S.config.workflow.router === "deepseek" : body(id)?.state === "ready");
   function fields(id) {
     const b = body(id), c = cfg.bodies[id], list = S.models[id] || [], slug = bySlug(id), out = h("p", { className: "small soft slide-out", role: "status" });
     const now = () => { if (!slug) return { model: c.model, effort: c.effort }; const m = c.model.match(/^(.*)-(low|medium|high|xhigh|max)$/); return m ? { model: m[1], effort: m[2] } : { model: c.model, effort: "" }; };
-    const levels = (model) => { const got = list.find((m) => m.id === model)?.efforts || []; return got.length ? got : list.length && slug ? [] : Object.keys(EFFORT); };
+    const levels = (model) => { if (b.effort === false) return []; const got = list.find((m) => m.id === model)?.efforts || []; return got.length ? got : list.length && slug ? [] : Object.keys(EFFORT); }; // 有的命令行不让在启动时指定思考强度：不显示档位
     const put = (model, effort) => { if (slug) { c.model = model && effort ? `${model}-${effort}` : model; c.effort = ""; } else { c.model = model; c.effort = effort; } touched(); draw(); };
     const cur = now(), known = list.some((m) => m.id === cur.model), steps = levels(cur.model);
     // 换型号时思考强度跟着走：新型号也有原来那一档就留着，没有就换成“中”（或者它有的第一档）
@@ -1330,12 +1348,23 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
         tip(h("label", { className: "cft" }, h("span", {}, "不适合"), h("input", { type: "text", value: c.bad || "", maxLength: 120, placeholder: "什么活别交给它", oninput: (e) => { c.bad = e.target.value; touched(); } })), "按你自己的体验写。写在这里的事，主持人会尽量不交给它。")),
       id === "claude" && sw(c, "allow_commands", "允许它自己运行命令", "Claude Code 的 auto 模式：写代码时可以自己跑命令（比如装依赖、跑测试）。关着更稳妥。"),
       id === "gemini" && sw(c, "allow_commands", "允许它自己运行命令", "写代码时可以自己跑命令（比如装依赖、跑测试、用 curl 下载）。关着时命令一律不放行，它只能读写文件。关着更稳妥。"),
+      ["qwen", "glm", "kimi"].includes(id) && sw(c, "allow_commands", "允许它自己运行命令", "写代码时可以自己跑命令（比如装依赖、跑测试）。关着时它只能读写文件，跑命令的工具是关掉的；开了就全部放行，不再一条一条问。关着更稳妥。"),
       id === "gpt" && sw(c, "allow_commands", "允许它的命令直接联网", "它写代码时本来就在沙箱里跑命令。关着时，要联网的命令先被沙箱拦下，再由 Codex 自己的审核决定放不放；开了就直接放行，装依赖更顺。关着更稳妥。"),
       h("div", { className: "slide-acts" },
         h("button", { onclick: act(async () => { out.textContent = "正在发一句最短的话……"; const r = await api(`bodies/${id}/test`, {}); out.textContent = r.ok ? `通了，用时 ${r.seconds} 秒：${r.text}` : `没通：${r.error}`; }) }, "试一句"),
         h("button", { onclick: act(async () => { S = await api(`bodies/${id}/wake`, {}); side(); live(); }) }, "重新检测"),
-        toolReady(S.setup.find((t) => t.id === id) || {}) && h("button", { onclick: signOut(id, () => { side(); draw(); }) }, "退出登录"),
+        toolReady(S.setup.find((t) => t.id === id) || {}) && (S.setup.find((t) => t.id === id).can_logout ? h("button", { onclick: signOut(id, () => { side(); draw(); }) }, "退出登录")
+          : h("button", { title: "它没有退出登录的命令：到配置向导里打开它自己的窗口，在那里换", onclick: () => go("#/setup") }, "换登录方式")),
         ["missing", "login"].includes(b.state) && h("button", { className: "primary", onclick: () => go("#/setup") }, b.state === "missing" ? "去安装" : "去登录")), out];
+  }
+  // DeepSeek 能动手的那一面：借千问的命令行。只在千问的登录方式里带它的型号时才用得上。
+  function handsCard(id) {
+    const b = body(id), c = cfg.bodies[id], list = S.models[id] || [];
+    if (!b || !c) return null;
+    return h("section", { className: "card" }, h("b", {}, "让它也能动手"),
+      h("p", { className: "small soft", style: "margin:4px 0 8px" }, list.length ? `千问的命令行里有它的型号。打开以后它是个正经的成员：能读写项目、写代码、审查，可以拖进“分工”页的星座里。型号、会话都是它自己的，和千问互不相干。花谁的额度看型号的来路：千问套餐里带的，和千问是同一份；你在千问的窗口里 /auth →“第三方供应商”里用 DeepSeek 自己的 key 加的，花的是你 DeepSeek 账户里的余额。` : "要千问的命令行里有 DeepSeek 的型号才行：千问的套餐里带的（比如 Token Plan），或者你在千问的窗口里 /auth →“第三方供应商”里用 DeepSeek 自己的 key 加的。现在都没有。"),
+      list.length > 0 && tip(h("label", { className: "sw" }, h("input", { type: "checkbox", checked: c.enabled, onchange: (e) => { c.enabled = e.target.checked; touched(); } }), h("i"), h("span", {}, c.enabled ? `已打开 · ${b.state === "ready" || !S.config.bodies[id].enabled ? "可用" : b.reason}` : "打开")), "打开以后点右上角的保存才生效。它借的是千问的命令行，不用另外安装和登录。"),
+      list.length > 0 && tip(h("label", { className: "cfs wide", style: "margin-top:8px" }, h("span", {}, "动手时用的型号"), h("select", { onchange: (e) => { c.model = e.target.value; touched(); } }, [["", `默认（${list[0].label}）`], ...list.map((m) => [m.id, m.label])].map(([v, l]) => h("option", { value: v, selected: v === c.model }, l)))), "只列千问的命令行里归 DeepSeek 的那几个型号。两种来路都有时，括号里写着花的是哪一份；没另选就默认用你自己 key 的那个。"));
   }
   function draw(dir = 0) {
     const id = ids[at], b = body(id);
@@ -1343,27 +1372,132 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
     who.replaceChildren(h("img", { src: `/avatars/${id}.jpg`, alt: "", draggable: false }), h("div", { className: "grow" }, h("h2", {}, NAMES[id]), h("p", { className: "slide-state" }, h("i", { className: `dot ${ready(id) ? "" : "off"}` }), h("span", {}, said(id)))),
       ...(id === "deepseek" ? [] : [tip(h("label", { className: "sw" }, h("input", { type: "checkbox", checked: cfg.bodies[id].enabled, onchange: (e) => { cfg.bodies[id].enabled = e.target.checked; touched(); } }), h("i"), h("span", {}, "启用")), "关掉以后不再给这一家派任何活，它的额度也不再查。")]));
     who.className = `slide-who ${id}`;
-    stage.replaceChildren(...(id === "deepseek" ? [routerCard()] : fields(id)).flat().filter(Boolean));
+    stage.replaceChildren(...(id === "deepseek" ? [routerCard(), handsCard(id)] : fields(id)).flat().filter(Boolean));
     dots.replaceChildren(...ids.map((x, i) => h("button", { type: "button", className: `${x}${i === at ? " on" : ""}${ready(x) ? " lit" : ""}`, title: NAMES[x], "aria-label": NAMES[x], onclick: () => turn(i - at) }, h("img", { src: `/avatars/${x}.jpg`, alt: "", draggable: false }))));
     paintSky?.mark(id);
   }
   const turn = (step) => { if (!step) return; at = (at + step + ids.length) % ids.length; me.at = at; draw(step); };
   const model = h("section", { className: "conf-model" }, h("button", { className: "slide-go prev", title: "上一家", "aria-label": "上一家", onclick: () => turn(-1) }, icon("back", 20)), h("button", { className: "slide-go next", title: "下一家", "aria-label": "下一家", onclick: () => turn(1) }, icon("forward", 20)), who, stage, dots);
 
+  // —— 分工星图：每个角色是一个星座，把模型的星星拖进去就上任，连线的先后就是顺位 ——
+  // 角色、名字、必选、多家怎么算、最多几家、说明。排列的次序就是干活的先后（前六个在主线上，顾问和杂活在旁边）。
+  const TEAM = [
+    ["host", "主持", true, "按顺位", 9, "每句话先到主持人这里，由它自己答，或者交给别人。排在前面的先上，用不了就换下一家。"],
+    ["scout", "侦察", false, "按顺位", 9, "动手前先把项目通读一遍，写个简报给规划的人。空着就不侦察。"],
+    ["plan", "出方案", false, "各出一版", 2, "动手前这里的两家各写一版方案，再合并并标出分歧。只放一家就只出一版；空着就由动手的那家自己写计划。"],
+    ["build", "动手", true, "按顺位", 9, "写代码、改文件、跑命令。排第一的是主笔；返工没过时换下一家接手。"],
+    ["review", "审查", true, "每席都审", 9, "写完以后这里的每一家各审一遍。主笔不审自己写的，由别家补上。"],
+    ["synth", "综合", false, "按顺位", 9, "会审之后把几家的话合成一份结论。空着就由主持人兼任。"],
+    ["advisor", "顾问", false, "只设一位", 1, "不主持、不写代码、不占审查席，只在方案有分歧、最后审查还有争议时出主意。适合额度金贵的那一家。"],
+    ["chore", "杂活", false, "只收 DeepSeek", 1, "记项目笔记、压缩长对话这类纯文字的活。DeepSeek 在这里就交给它，省下三家的额度；它不在时由三家自己做。"]];
+  const seats = { // 每个星座里现在是谁、怎么改
+    host: [() => cfg.roles.host, (v) => (cfg.roles.host = v)],
+    scout: [() => (f.use_scout ? cfg.roles.scout : []), (v) => { cfg.roles.scout = v; f.use_scout = v.length > 0; }],
+    plan: [() => (f.dual_plan ? f.planners : f.planners.slice(0, 1)), (v) => { f.planners = v; f.dual_plan = v.length > 1; }], // 以前关掉了“各出一版”的：只有第一家真的在出方案
+    build: [() => cfg.roles.build, (v) => (cfg.roles.build = v)],
+    review: [() => f.review_panel, (v) => (f.review_panel = v)],
+    synth: [() => cfg.roles.synth, (v) => (cfg.roles.synth = v)],
+    advisor: [() => (f.advisor ? [f.advisor] : []), (v) => (f.advisor = v.at(-1) || "")],
+    chore: [() => (f.deepseek_chores && S.deepseek.key ? ["deepseek"] : []), (v) => (f.deepseek_chores = v.includes("deepseek"))] };
+  // 谁能进哪个星座：杂活现在只收 DeepSeek；“动手”和“侦察”要读写项目，只收能动手的成员（成员登记表里写着）
+  // DeepSeek 要进别的星座，得先让它能动手（千问的登录里带它的型号，并在它的卡片里打开了）；只有 key 的话它只做预检和杂活。
+  const handy = (id) => id !== "deepseek" || (!!body(id) && !!cfg.bodies.deepseek?.enabled);
+  const fits = (role, id) => (role === "chore" ? id === "deepseek" : handy(id) && (!["build", "scout"].includes(role) || body(id)?.hands !== false));
+  // 分工方案：现在这套分工叫什么（和哪一套一模一样就是哪一套），换用、另存、删除
+  const ROLE_KEYS = ["host", "scout", "plan", "build", "review", "synth", "answer", "route", "browse"];
+  const lineupNow = () => ({ roles: cfg.roles, planners: f.planners, review_panel: f.review_panel, advisor: f.advisor, use_scout: f.use_scout, dual_plan: f.dual_plan });
+  const sig = (l) => JSON.stringify([ROLE_KEYS.map((k) => l.roles[k]), l.planners, l.review_panel, l.advisor, l.use_scout, l.dual_plan]);
+  const lineups = () => ({ ...S.templates, ...S.config.lineups });
+  const lineupName = () => Object.entries(lineups()).find(([, l]) => sig(l) === sig(lineupNow()))?.[0] || "";
+  const useLineup = (name) => { const l = structuredClone(lineups()[name]); cfg.roles = l.roles; Object.assign(f, { planners: l.planners, review_panel: l.review_panel, advisor: l.advisor, use_scout: l.use_scout, dual_plan: l.dual_plan }); touched(); drawTeam(); };
+  // 星图上不摆的那两条顺位跟着排：规划的人先是出方案的，再是动手的；替补审查的人先是审查席上的，再是动手的。
+  const settle = () => {
+    const plan = [...new Set([...f.planners, ...cfg.roles.build])].filter((b) => b !== f.advisor);
+    cfg.roles.plan = plan.length ? plan : [...cfg.roles.build]; cfg.roles.review = [...new Set([...f.review_panel, ...cfg.roles.build])];
+    touched(); drawTeam();
+  };
+  const take = (role, id) => seats[role][1](seats[role][0]().filter((x) => x !== id));
+  function put(role, id, before = "", from = "") {
+    const def = TEAM.find((t) => t[0] === role), [get, set] = seats[role];
+    if (!fits(role, id)) return toast(role === "chore" ? "杂活现在只有 DeepSeek 能接。它不在时，由别的成员用各自的轻量型号做。" : id === "deepseek" ? "DeepSeek 现在只做预检和杂活。要它进别的星座，得千问的登录里带它的型号，再到“配置”页它的卡片里打开“让它也能动手”。" : `${NAMES[id]} 只收发文字，进不了“${def[1]}”。`);
+    if (role === "chore" && !S.deepseek.key) return toast("杂活靠的是 DeepSeek 自己的 key，还没有填。到“配置”页的模型框里切到 DeepSeek 填上。");
+    const go = () => {
+      const list = get().filter((x) => x !== id), at = before && before !== id ? list.indexOf(before) : -1;
+      at < 0 ? list.push(id) : list.splice(at, 0, id);
+      while (list.length > def[4]) list.splice(list.findIndex((x) => x !== id), 1); // 坐满了：新来的留下，最前面的旧人让位
+      if (from && from !== role) take(from, id);
+      // 顾问不主持、不写代码、不占审查席：当了顾问就从别的星座里退出来；反过来，去别处上任就不再是顾问
+      if (role === "advisor") for (const r of ["host", "scout", "plan", "build", "review", "synth"]) take(r, id);
+      else if (f.advisor === id) f.advisor = "";
+      set(list); settle();
+    };
+    // 当顾问会让它从别的星座里退出来。不声不响地退，看着像出了错：先说清楚它会离开哪几处、哪个必选的会空出来，点了头再动。
+    const leaving = role === "advisor" ? TEAM.filter(([r]) => !["advisor", "chore"].includes(r) && r !== from && seats[r][0]().includes(id)) : [];
+    if (!leaving.length) return go();
+    const empty = leaving.filter(([r, , need]) => need && seats[r][0]().length === 1).map(([, label]) => `“${label}”`);
+    act(async () => { if (await ask({ title: `让 ${NAMES[id]} 只当顾问？`, text: `顾问不主持、不写代码、不占审查席，只在别人拿不准时出主意。放进来以后，${NAMES[id]} 会从这几个星座里退出：${leaving.map(([, label]) => label).join("、")}。${empty.length ? `其中${empty.join("、")}会空出来，要再放一家进去才能保存。` : ""}`, ok: "只当顾问" })) go(); })();
+  }
+  const starPos = (n, i) => { const half = Math.min(32, 12 * (n - 1)); return n === 1 ? [50, 44] : [50 - half + ((2 * half) / (n - 1)) * i, i % 2 ? 30 : 56]; }; // 星星少的时候收拢些，别挤到隔壁星座去
+  let drag = null, picked = "";
+  const teamSky = h("div", { className: "team-sky" }), teamDock = h("div", { className: "team-dock" }), teamBar = h("div", { className: "team-bar" }), teamNote = h("b", {});
+  const star = (id, role, i, n) => {
+    const b = id === "deepseek" ? { label: "DeepSeek" } : body(id), off = id === "deepseek" ? !S.deepseek.key && !cfg.bodies.deepseek?.enabled : !cfg.bodies[id].enabled;
+    const el = h("button", { type: "button", className: `star ${id}${i === 0 && role ? " first" : ""}${off ? " off" : ""}`, draggable: true, title: role ? `${b.label}：点一下调顺位或卸任，也可以直接拖` : `${b.label}：拖进星座，或者点一下再点星座`,
+      "aria-pressed": role ? undefined : String(picked === id) }, h("img", { src: `/avatars/${id}.jpg`, alt: "", draggable: false }), h("span", {}, b.label));
+    el.addEventListener("dragstart", (e) => { drag = { id, from: role }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", id); el.classList.add("lifting"); });
+    el.addEventListener("dragend", () => { drag = null; el.classList.remove("lifting"); for (const x of teamSky.children) x.classList.remove("over", "no"); });
+    if (!role) el.onclick = () => { picked = picked === id ? "" : id; drawTeam(); };
+    else {
+      const [x, y] = starPos(n, i); el.style.left = `${x}%`; el.style.top = `${y}%`;
+      const move = (step) => () => { const list = [...seats[role][0]()]; list.splice(i, 1); list.splice(i + step, 0, id); seats[role][1](list); settle(); };
+      el.onclick = (e) => { e.stopPropagation(); menu(el, [{ label: "往前排", disabled: i === 0, run: move(-1) }, { label: "往后排", disabled: i === n - 1, run: move(1) }, { label: "卸任", danger: true, run: () => { take(role, id); settle(); } }]); };
+      el.addEventListener("dragover", (e) => { if (drag && fits(role, drag.id)) e.preventDefault(); });
+      el.addEventListener("drop", (e) => { if (!drag) return; e.preventDefault(); e.stopPropagation(); put(role, drag.id, id, drag.from); }); // 落在一颗星上：排到它前面
+    }
+    return el;
+  };
+  function drawTeam() {
+    const name = lineupName(), all = lineups(), flow = h("div", { className: "team-flow" });
+    flow.innerHTML = '<svg viewBox="0 0 400 200" preserveAspectRatio="none"><path d="M95 31H105M195 31H205M295 31H305M350 97V100H50V103M95 131H105"/></svg>';
+    teamNote.textContent = name || "自己排的"; teamSky.classList.toggle("picking", !!picked);
+    teamBar.replaceChildren(...[h("span", { className: "soft" }, "分工方案"),
+      h("select", { "aria-label": "分工方案", onchange: (e) => useLineup(e.target.value) }, [...(name ? [] : [["", "自己排的（还没存成方案）"]]), ...Object.keys(all).map((k) => [k, k in S.templates ? `${k}（自带模板）` : k])].map(([v, l]) => h("option", { value: v, selected: v === name }, l))),
+      h("button", { type: "button", onclick: act(async () => {
+        const v = await ask({ title: "把现在的分工存成方案", text: "起个名字，以后在这里一选就换回这套分工。和已有的方案同名会覆盖它。", ok: "存下", fields: [{ label: "名字", value: name in S.config.lineups ? name : "", hint: "例如 省额度、赶工" }] });
+        if (!v || !v[0].trim()) return;
+        S = await api("lineups", { name: v[0].trim(), lineup: lineupNow() }); drawTeam();
+        toast(dirty() ? `已存下“${v[0].trim()}”。要让它现在就生效，再点右上角的“保存改动”。` : `已存下“${v[0].trim()}”`);
+      }) }, "另存为方案…"),
+      name in S.config.lineups && h("button", { type: "button", className: "plain danger", onclick: act(async () => { if (await ask({ title: `删除方案“${name}”？`, text: "只是删掉这个存档。现在正在用的分工不变。", ok: "删除", danger: true })) { S = await api("lineups", { name, delete: true }); drawTeam(); } }) }, "删除这套"),
+      h("span", { className: "grow" }), h("span", { className: "soft small" }, "连线的先后就是顺位，最亮的那颗先上")].filter(Boolean));
+    teamSky.replaceChildren(flow, ...TEAM.map(([role, label, need, how, , text]) => {
+      const list = seats[role][0](), lines = h("div", { className: "team-lines" });
+      if (list.length > 1) lines.innerHTML = `<svg viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points="${list.map((_, i) => starPos(list.length, i).join(",")).join(" ")}"/></svg>`;
+      const cell = tip(h("div", { className: `team-role ${need ? "must" : "opt"}${need && !list.length ? " need" : ""}`, onclick: () => { if (picked) { const id = picked; picked = ""; put(role, id); } } }, lines,
+        h("div", { className: "team-stars" }, list.length ? list.map((id, i) => star(id, role, i, list.length)) : h("i", { className: "team-empty" })),
+        h("div", { className: "team-name" }, h("b", {}, label, need ? " · 必选" : ""), h("small", {}, need && !list.length ? "至少放一家" : list.length ? how : "空着")),
+        picked && fits(role, picked) && h("button", { type: "button", className: "team-add", onclick: (e) => { e.stopPropagation(); const id = picked; picked = ""; put(role, id); } }, `放进${label}`)), text);
+      cell.addEventListener("dragover", (e) => { if (!drag) return; const ok = fits(role, drag.id); cell.classList.toggle("over", ok); cell.classList.toggle("no", !ok); if (ok) e.preventDefault(); });
+      cell.addEventListener("dragleave", (e) => { if (!cell.contains(e.relatedTarget)) cell.classList.remove("over", "no"); });
+      cell.addEventListener("drop", (e) => { if (!drag) return; e.preventDefault(); put(role, drag.id, "", drag.from); });
+      return cell;
+    }));
+    teamDock.replaceChildren(h("span", {}, "星港"), ...ids.map((id) => star(id, "", 0, 0)), h("span", { className: "grow" }), h("small", { className: "soft" }, picked ? `已选中 ${NAMES[picked]}：点一个星座把它放进去` : "把星星拖进星座就上任；从星座拖回这里就卸任"));
+  }
+  teamDock.addEventListener("dragover", (e) => { if (drag?.from) e.preventDefault(); });
+  teamDock.addEventListener("drop", (e) => { if (!drag?.from) return; e.preventDefault(); take(drag.from, drag.id); settle(); });
+  const teamBox = h("div", { className: "conf-team" }, teamBar, teamSky, teamDock);
+
   // —— 右边几栏 ——
-  const roles = { host: "主持", plan: "规划", build: "动手", review: "替补审查", synth: "综合", scout: "侦察" };
-  const chain = (k) => one(roles[k], cfg.roles[k].join(","), [...new Set([cfg.roles[k].join(","), ...CHAINS])].map((v) => [v, v.split(",").map((x) => NAMES[x]).join("→")]), (v) => (cfg.roles[k] = v.split(",")), `${roles[k]}这一步按这个顺序找人，前一家用不了就换下一家。你在输入框旁边点了名的那家总是排最前。`);
   const source = h("p", { className: "small soft" });
   const grid = h("div", { className: "conf-grid" }, h("div", { className: "conf-col" },
     h("section", { className: "cf" }, h("h3", {}, "Claude 用哪份额度"),
       one("来源", f.claude_from, [["auto", "自动：订阅的能用就用订阅的，否则借 Gemini 自带的"], ["cli", "只用订阅的"], ["agy", "只用 Gemini 自带的那份"]], (v) => (f.claude_from = v), "Claude 有两个来路：你自己的订阅，或者 Gemini 自带的那一小份。借来的那份少，所以用它时 Claude 只当顾问，由 Gemini 主持、GPT 写代码。两种情况下的分工顺序各存各的。"), source),
     h("section", { className: "cf" }, h("h3", {}, "分工"),
       one("怎么决定做法", f.flow, [["host", "主持人：带着完整对话自己决定"], ["route", "先分类：只看这一句话（老办法）"]], (v) => (f.flow = v), "主持人方式：每句话先到主持人那里，它自己答，或者写明交给谁、怎么做，每个决定都写在对话里。先分类：由一个模型看一眼这句话，在几种做法里选一种。"),
-      h("div", { className: "cf-grid3" }, Object.keys(roles).map(chain)),
-      some("审查席", () => f.review_panel, (v) => (f.review_panel = v), "写完代码后固定请这几家审查：GPT 查逻辑和边界，Gemini 通读项目查遗漏，Claude 用全新会话看整体。缺席的由别家按同样的重点补上。"),
-      some("出方案", () => f.planners, (v) => (f.planners = v), "动手前由这两家各写一版方案，再合并并标出分歧。你点名的那家总会参与。"),
-      h("div", { className: "cf-sw2" }, sw(f, "approve_plan", "动手前先让我看计划", "协作开发时，计划写好先停下来等你点头或提意见，再开始改文件。"), sw(f, "dual_plan", "两家各出一版方案", "关掉就只出一版，更快更省，少了互相比对。"),
-        sw(f, "use_scout", "先请 Gemini 侦察项目", "动手前先让 Gemini 把项目通读一遍、写个简报，规划的人就不用自己翻。小项目可以关。"), sw(f, "auto_light", "简单的活自动用轻量型号", "判断出任务简单时，写代码和回答换成各家的轻量型号。审查始终用强的。")),
+      tip(h("div", { className: "cf-team" }, h("span", {}, "谁干什么"), teamNote, h("span", { className: "grow" }), h("button", { type: "button", onclick: () => show("team") }, "去分工星图里排")), "每一步谁来、谁替补，在“分工”那一页的星图上排：把模型拖进角色的星座里。排好的可以存成方案，以后一选就换。"),
+      h("div", { className: "cf-sw2" }, sw(f, "approve_plan", "动手前先让我看计划", "协作开发时，计划写好先停下来等你点头或提意见，再开始改文件。"), sw(f, "auto_light", "简单的活自动用轻量型号", "判断出任务简单时，写代码和回答换成各家的轻量型号。审查始终用强的。"),
+        sw(f, "takeover", "返工没过就换一家接手", "返工的轮数用完、审查还是没过时，交给你之前，先换“动手”星座里的下一家接手再改一次。一轮任务只换这一次。")),
       h("div", { className: "cf-row tight" }, num(f, "max_rounds", "审查不过最多返工", "审查没通过时，最多让它改几轮。到了还没过就停下来交给你。", "轮"), num(f, "step_timeout_s", "单步最长", "任何一步超过这么久就终止。", "秒"))),
     ), h("div", { className: "conf-col" },
     h("section", { className: "cf" }, h("h3", {}, "省额与记忆"),
@@ -1381,23 +1515,27 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
   const extBox = h("div", { className: "conf-ext" });
   const ext = () => extBox.replaceChildren(h("div", { className: "ext-col" }, pluginCards()), h("div", { className: "ext-col" }, skillCards()));
   const main = h("div", { className: "conf-body" }, model, grid);
-  const tabs = [["set", "配置"], ["ext", "技能与插件"]].map(([id, label]) => h("button", { type: "button", "data-tab": id, onclick: () => show(id) }, label));
-  function show(id) { me.tab = tab = id; main.hidden = id !== "set"; extBox.hidden = id !== "ext"; saveBtn.hidden = id !== "set"; for (const t of tabs) t.classList.toggle("on", t.dataset.tab === id); if (id === "ext") ext(); hint.textContent = id === "ext" ? "技能是你常说的一段要求，在输入框里打 / 就能用。插件是 MCP 服务，给三家模型加上新的工具。这一页改了立刻生效，不用点保存。" : REST; }
+  const tabs = [["set", "配置"], ["team", "分工"], ["ext", "技能与插件"]].map(([id, label]) => h("button", { type: "button", "data-tab": id, onclick: () => show(id) }, label));
   const REST = "把鼠标移到任何一项上，这里会说明它是干什么的。改完点右上角的“保存”。";
+  const rest = () => (tab === "ext" ? "技能是你常说的一段要求，在输入框里打 / 就能用。插件是 MCP 服务，给三家模型加上新的工具。这一页改了立刻生效，不用点保存。"
+    : tab === "team" ? "把星港里的星星拖进星座就上任，拖回星港就卸任；也可以先点星星，再点星座。鼠标移到星座上，这里会说明这个角色干什么。改完点右上角的“保存”。" : REST);
+  function show(id) { me.tab = tab = id; main.hidden = id !== "set"; teamBox.hidden = id !== "team"; extBox.hidden = id !== "ext"; saveBtn.hidden = id === "ext"; for (const t of tabs) t.classList.toggle("on", t.dataset.tab === id); if (id === "ext") ext(); if (id === "team") { picked = ""; drawTeam(); } hint.textContent = rest(); }
   const close = act(async () => { if (dirty() && !(await ask({ title: "还有没保存的改动", text: "关掉配置，这些改动就丢了。", ok: "不保存，关掉", danger: true }))) return; configClose(); });
   saveBtn.onclick = act(async () => {
     // 这一页填的分工顺序是打开时那种策略的。开着的时候策略换了，照着存会把旧策略的顺序写进新策略里：先重画，让用户对着新的改。
     if (!!S.claude?.advising !== shownFor) { toast("Claude 用的额度刚刚换了，分工也跟着换了。这一页已经刷新，请对着新的再改。"); return configOpen(tab); }
+    const gap = TEAM.find(([role, , need]) => need && !seats[role][0]().length);
+    if (gap) { show("team"); return toast(`“${gap[1]}”还空着，至少放一家再保存。`); }
     S = await api("config", mine()); store("picks", {}); side();
     toast(!!S.claude?.advising !== shownFor ? `已保存。${strategyText()}` : "已保存"); // 状态更新可能比这里先到，把换策略的提示盖掉，所以连着一起说
     configOpen(tab);
   });
-  const el = h("div", { className: quiet ? "conf" : "conf fresh" }, h("header", { className: "conf-top" }, h("div", { className: "seg" }, tabs), h("span", { className: "grow" }), saveBtn, h("button", { onclick: close, title: "收起配置，回到面板（Esc）" }, icon("close", 16), "收起")), main, extBox, hint);
+  const el = h("div", { className: quiet ? "conf" : "conf fresh" }, h("header", { className: "conf-top" }, h("div", { className: "seg" }, tabs), h("span", { className: "grow" }), saveBtn, h("button", { onclick: close, title: "收起配置，回到面板（Esc）" }, icon("close", 16), "收起")), main, teamBox, extBox, hint);
   // 说明栏：鼠标或键盘走到哪一项，就说哪一项
   el.addEventListener("animationend", (e) => { if (e.target === el) el.classList.remove("fresh"); }); // 滑进来只滑一次
   const explain = (e) => { for (let n = e.target; n && n !== el; n = n.parentNode) if (TIPS.has(n)) return void (hint.textContent = TIPS.get(n)); };
   el.addEventListener("pointerover", explain); el.addEventListener("focusin", explain);
-  el.addEventListener("pointerleave", () => (hint.textContent = tab === "ext" ? hint.textContent : REST));
+  el.addEventListener("pointerleave", () => (hint.textContent = tab === "ext" ? hint.textContent : rest()));
   // 后台状态变了（连上了、额度变了）：只更新会变的那几处，正在填的东西不动
   function live() {
     for (const [x, d] of ids.map((id, i) => [id, dots.children[i]])) d?.classList.toggle("lit", !!ready(x));
@@ -1415,7 +1553,7 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
     paintSky?.aim(free > 240 && base > 0 ? { x: free / 2 / w, y: 0.5, k: Math.max(0.28, Math.min(1, (free - 36) / (2.24 * base))) } : { x: 0.5, y: 0.43, k: 1 });
   }
   const me = { el, tab, at, shownFor, live, place, ext, close, slide: () => draw(), pick: (id) => { const i = ids.indexOf(id); if (i >= 0) { show("set"); turn(i - at); } } };
-  draw(); show(tab);
+  draw(); drawTeam(); show(tab);
   return me;
 }
 function configOpen(tab = "set") { conf = makeConf(tab, conf?.at || 0, !!conf); return usagePage(); }
@@ -1606,11 +1744,26 @@ async function sync() {
     }
   }
 }
+// —— 后来登记的成员 —— 最早的几家，颜色写在样式表里，头像是现成的图。后来登记的不一定有：
+// 颜色按成员登记表里写的来（没写就按名字算一个，同一个名字每次算出来都一样）；头像图片没有，就画一个带首字的色块顶着。
+const tint = (id, dark) => { const b = S?.members?.find((x) => x.id === id), hue = [...String(id)].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 7); return b?.color?.[dark ? 1 : 0] || `hsl(${hue} ${dark ? "80% 72%" : "55% 40%"})`; };
+function dress() {
+  const known = getComputedStyle(document.documentElement), extra = S.members.filter((b) => b.color?.[0] || !known.getPropertyValue(`--${b.id}`).trim()); // 样式表里已经有颜色、登记表里又没另写的，不动它
+  if (!extra.length) return;
+  document.head.append(h("style", {}, extra.map((b) => `:root,[data-theme=light]{--${b.id}:${tint(b.id, false)}}[data-theme=dark]{--${b.id}:${tint(b.id, true)}}.${b.id}{--c:var(--${b.id})}`).join("")));
+}
+addEventListener("error", (e) => { // 头像加载不出来：换成带首字的色块。只换一次，免得色块自己也出错时没完没了
+  const img = e.target, id = img?.tagName === "IMG" && !img.dataset.drawn && /\/avatars\/([a-z0-9]+)\.jpg/.exec(img.getAttribute("src") || "")?.[1];
+  if (!id || !NAMES[id]) return;
+  img.dataset.drawn = "1";
+  img.src = "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="${tint(id, false)}"/><text x="32" y="43" font-size="30" font-family="sans-serif" font-weight="600" text-anchor="middle" fill="#fff">${NAMES[id][0].replace(/[<&]/g, "")}</text></svg>`);
+}, true);
 S = await api("state");
+dress();
 browserJobs(); petTell();
 theme();
 booted = true;
 document.body.classList.toggle("folded", !!localStorage.folded || innerWidth < 760);
-if (!S.demo && !localStorage.setupDone && !S.setup.every(toolReady)) location.hash = "#/setup";
+if (!S.demo && !localStorage.setupDone && !S.setup.filter((t) => !t.optional).every(toolReady)) location.hash = "#/setup"; // 可选的成员没装不算没配好
 await render();
 sync();

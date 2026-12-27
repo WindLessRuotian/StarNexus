@@ -16,6 +16,7 @@ from typing import Any, Callable
 from .bodies import Body, make
 from .config import Config
 from .governor import Governor
+from .members import BODIES, MEMBERS
 from .process import NO_WINDOW, kill_tree
 
 
@@ -24,21 +25,30 @@ def _script(url: str) -> list[str]:
             f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; irm {url} | iex"]
 
 
-SOURCES = {
-    "git": "winget install Git.Git（微软软件源）",
-    "claude": "https://claude.ai/install.ps1",
-    "gpt": "https://chatgpt.com/codex/install.ps1",
-    "gemini": "https://antigravity.google/cli/install.ps1",
-}
-INSTALL = {
-    "git": ["winget", "install", "--id", "Git.Git", "-e", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"],
-    **{name: _script(SOURCES[name]) for name in ("claude", "gpt", "gemini")},
-}
-LOGIN = {"claude": ["auth", "login"], "gpt": ["login"], "gemini": ["login"]}
-LOGOUT = {"claude": ["auth", "logout"], "gpt": ["logout"], "gemini": ["logout"]}  # 都是各家命令行自带的退出登录
+GIT_SOURCE = "winget install Git.Git（微软软件源）"
+GIT_INSTALL = ["winget", "install", "--id", "Git.Git", "-e", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]
+# 各家怎么装、怎么登录、怎么退出，都按成员登记表（members.py）里写的来。下面三张表留给测试替换其中一项用：这里有就用这里的，没有才看登记表。
+INSTALL: dict[str, list[str]] = {}
+LOGIN: dict[str, list[str]] = {}
+LOGOUT: dict[str, list[str]] = {}
 LOGOUT_LIMIT = 60
-# 能安静查询登录状态的两家边等边查；agy 等它自己退出再查。
-POLLED = ("claude", "gpt")
+
+
+def source(name: str) -> str:
+    return GIT_SOURCE if name == "git" else MEMBERS[name].source
+
+
+def install_command(name: str) -> list[str]:
+    return INSTALL.get(name) or (GIT_INSTALL if name == "git" else _script(MEMBERS[name].source))
+
+
+def login_args(name: str) -> list[str]:
+    return LOGIN.get(name) or list(MEMBERS[name].login)
+
+
+def logout_args(name: str) -> list[str]:
+    """各家命令行自带的退出登录。"""
+    return LOGOUT.get(name) or list(MEMBERS[name].logout)
 INSTALL_LIMIT = 900
 LOGIN_LIMIT = 900
 
@@ -71,7 +81,7 @@ class Setup:
         self._jobs: dict[str, dict[str, Any]] = {}
 
     def names(self) -> list[str]:
-        return ["git", "claude", "gpt", "gemini"]
+        return ["git", *BODIES]
 
     def _body(self, name: str) -> Body:
         """这里装的、登录的 Claude 说的都是订阅版那个程序：即使眼下借的是 Gemini 自带的那份，也按常规策略里的路径找它。"""
@@ -82,7 +92,10 @@ class Setup:
         for name in self.names():
             with self._lock:
                 job = self._jobs.get(name) or {}
-                row = {"id": name, "source": SOURCES[name], "phase": job.get("phase", ""), "error": job.get("error", ""), "log": list(job.get("log", ()))[-6:]}
+                row = {"id": name, "label": "Git" if name == "git" else MEMBERS[name].label, "cli": "" if name == "git" else MEMBERS[name].cli,
+                       "account": "" if name == "git" else MEMBERS[name].account, "optional": name != "git" and MEMBERS[name].optional,
+                       "shares": "" if name == "git" else MEMBERS[name].shares,  # 借别家的命令行和登录的：没有自己的“安装”“去登录”
+                       "can_logout": name != "git" and bool(logout_args(name)), "source": source(name), "phase": job.get("phase", ""), "error": job.get("error", ""), "log": list(job.get("log", ()))[-6:]}
             if name == "git":
                 row["installed"], row["login"] = shutil.which("git") is not None, True
             else:
@@ -93,6 +106,8 @@ class Setup:
     def start(self, name: str, action: str) -> None:
         if name not in self.names() or action not in ("install", "login") or (name == "git" and action == "login"):
             raise KeyError
+        if name in MEMBERS and MEMBERS[name].shares:
+            raise ValueError(f"它借的是 {MEMBERS[MEMBERS[name].shares].label} 的命令行和登录，到 {MEMBERS[MEMBERS[name].shares].label} 那一行去装、去登录")
         if self.demo:
             raise ValueError("演练模式不安装也不登录")
         with self._lock:
@@ -104,7 +119,7 @@ class Setup:
 
     def logout(self, name: str) -> None:
         """退出这一家命令行的登录（换账号前用）。跑的是它自带的退出命令，星枢不碰它存的凭据。很快，所以等它跑完再返回。"""
-        if name not in LOGOUT:
+        if name not in MEMBERS or not logout_args(name):
             raise KeyError
         if self.demo:
             raise ValueError("演练模式不安装也不登录")
@@ -118,7 +133,7 @@ class Setup:
             job = self._jobs[name] = {"phase": "logout", "error": "", "log": deque(maxlen=40), "proc": None, "stop": False}
         error = ""
         try:
-            done = subprocess.run([*cmd, *LOGOUT[name]], env=body.env(), cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True,
+            done = subprocess.run([*cmd, *logout_args(name)], env=body.env(), cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True,
                                   text=True, encoding="utf-8", errors="replace", timeout=LOGOUT_LIMIT, creationflags=NO_WINDOW)
             job["log"].extend(line.strip()[:200] for line in (done.stdout + "\n" + done.stderr).splitlines() if line.strip())
         except subprocess.TimeoutExpired:
@@ -159,6 +174,8 @@ class Setup:
         except OSError as exc:
             error = "没找到 winget。请到 https://git-scm.com/download/win 下载安装 Git，再点“重新检测”。" if name == "git" else f"启动失败：{exc}"
         refresh_path()
+        if action == "login" and not error and not job["stop"] and name in MEMBERS and MEMBERS[name].optional:
+            self.config.update({"bodies": {name: {"enabled": True}}})  # 可选的成员默认不启用：用户特意把它登录好了，就是要用它
         self.detect()
         with self._lock:
             job["phase"], job["proc"], job["error"] = "", None, "已取消" if job["stop"] else error
@@ -166,7 +183,7 @@ class Setup:
 
     def _install(self, name: str, job: dict[str, Any]) -> str:
         env = Body({}).env() | {"CODEX_NON_INTERACTIVE": "1"}
-        proc = subprocess.Popen(INSTALL[name], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(install_command(name), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
         job["proc"] = proc
         timer = threading.Timer(INSTALL_LIMIT, kill_tree, (proc,))
@@ -192,14 +209,14 @@ class Setup:
         if not cmd:
             return "还没安装"
         # 开一个看得见的窗口：它会自动打开浏览器；万一要粘贴验证码，也在这个窗口里粘贴。
-        proc = subprocess.Popen([*cmd, *LOGIN[name]], env=body.env(), cwd=Path.home(), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        proc = subprocess.Popen([*cmd, *login_args(name)], env=body.env(), cwd=Path.home(), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         job["proc"] = proc
         for _ in range(LOGIN_LIMIT // 3):
             try:
                 proc.wait(timeout=3)
                 break
             except subprocess.TimeoutExpired:
-                if name in POLLED and body.login_state() is True:
+                if MEMBERS[name].polled and body.login_state() is True:  # 能安静查登录状态的边等边查；不能的等它自己退出再查
                     try:
                         proc.wait(timeout=5)  # 让它自己收尾
                     except subprocess.TimeoutExpired:

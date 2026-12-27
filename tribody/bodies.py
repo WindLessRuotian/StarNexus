@@ -20,9 +20,9 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import FROZEN, ROOT, helper
+from .members import LABELS, MEMBERS  # 给人看的名字、各家的底细都在成员登记表里
 from .process import NO_WINDOW, run_stream
 
-LABELS = {"claude": "Claude", "gpt": "GPT", "gemini": "Gemini"}
 API_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
             "GEMINI_API_KEY", "GOOGLE_API_KEY")
 READ_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
@@ -91,7 +91,10 @@ def extract_json(text: str) -> Any:
 _VERBS = {"Read": "读", "view_file": "读", "read_file": "读", "Grep": "搜索", "grep_search": "搜索", "Glob": "找文件", "find_by_name": "找文件",
           "list_dir": "看目录", "Edit": "修改", "Write": "写", "MultiEdit": "修改", "write_to_file": "写", "replace_file_content": "修改",
           "multi_replace_file_content": "修改", "Bash": "运行", "PowerShell": "运行", "run_command": "运行", "WebSearch": "搜网页", "search_web": "搜网页",
-          "WebFetch": "读网页", "read_url_content": "读网页", "invoke_subagent": "派子任务", "Task": "派子任务", "Agent": "派子任务"}
+          "WebFetch": "读网页", "read_url_content": "读网页", "invoke_subagent": "派子任务", "Task": "派子任务", "Agent": "派子任务",
+          # 千问命令行的工具名
+          "write_file": "写", "edit": "修改", "notebook_edit": "修改", "read_many_files": "读", "glob": "找文件", "list_directory": "看目录",
+          "run_shell_command": "运行", "web_fetch": "读网页", "web_search": "搜网页", "agent": "派子任务", "task": "派子任务"}
 
 
 def tool_line(name: str, params: dict[str, Any]) -> str:
@@ -164,6 +167,7 @@ class Body:
         self.cfg = cfg
         self.pass_api_keys = pass_api_keys
         self.folders: list[Path] = []  # 附件所在的文件夹，只放行这几个
+        self.home: Path | None = None  # 这一家在这个项目里自己的文件夹（engine._member 指定）。会自己存会话和记忆的命令行用得上
         self.images: list[Path] = []
         # 这一步允许操作内置浏览器时，这里是工具服务要的地址和口令（见 browser.py）。
         # 三家 2026-12-26 都实测过：后台模式下能调到工具，各自要的写法不一样，见各自的 args。
@@ -657,7 +661,240 @@ class AgyClaude(Gemini):
     pool = "claude"
 
 
-CLASSES = {"claude": Claude, "gpt": Codex, "gemini": Gemini}
+def _qwen_catalog() -> dict[str, str]:
+    """千问命令行的设置里登记了哪些型号：型号的编号 → 它用的那个 key 叫什么名字。
+    只读编号和 key 的名字（比如 SOME_PLAN_API_KEY）；key 本身存在同一个文件的 env 里，那一项不读。"""
+    path = Path(os.environ.get("QWEN_HOME") or Path.home() / ".qwen") / "settings.json"
+    try:
+        groups = json.loads(path.read_text(encoding="utf-8")).get("modelProviders") or {}
+        found: dict[str, str] = {}
+        for items in groups.values():
+            for m in items:
+                found.setdefault(str(m["id"]), str(m.get("envKey") or ""))
+        return found
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def qwen_models(name: str = "") -> list[str]:
+    """千问命令行现在的登录方式里有哪些型号；给了成员的名字，就只要归它的那些（见 members.Member.family）。"""
+    catalog = _qwen_catalog()
+    found = list(catalog)
+    if not name:
+        return found
+    mine, taken = MEMBERS[name].family, tuple(p for m in MEMBERS.values() if m.id != name and (m.shares or m.id) == (MEMBERS[name].shares or name) for p in m.family)
+    if not mine:
+        return [x for x in found if not x.lower().startswith(taken)]
+    own = [x for x in found if x.lower().startswith(mine)]
+    # 同一家的型号可能有两个来路：千问的套餐里带的，和用户另外填了它自己的 key 加进来的。
+    # 自己的 key 排前面：用户特意去加，就是想花自己那份（比如 DeepSeek 账户里的余额），没另选型号时默认用它。
+    plan = qwen_plan_key()
+    return sorted(own, key=lambda x: catalog[x] == plan) if plan else own
+
+
+def qwen_plan_key() -> str:
+    """千问自己的型号用的是哪个 key（只是 key 的名字）。套餐里带的别家型号用的也是它。"""
+    catalog = _qwen_catalog()
+    return next((catalog[x] for x in qwen_models("qwen") if catalog.get(x)), "")
+
+
+def qwen_wallet(name: str) -> str:
+    """这一家的型号用的是哪个 key（只是 key 的名字）。用同一个 key 的几家花的是同一份额度。查不到返回空。"""
+    catalog = _qwen_catalog()
+    return next((catalog[model] for model in qwen_models(name) if catalog.get(model)), "")
+
+
+def wallet_mates(name: str) -> list[str]:
+    """和这一家花同一份额度的别的成员。借同一个命令行的几家，用的 key 相同才算同一份（千问套餐里带的 DeepSeek、智谱）；
+    另外填了自己的 key 的（Kimi）各算各的。从千问的设置里查不出来时，按成员登记表里写的来。"""
+    def key(b: str) -> str:
+        cls = CLASSES.get(b)
+        live = qwen_wallet(b) if cls and issubclass(cls, Qwen) else ""
+        return live or MEMBERS[b].wallet or MEMBERS[b].shares or b
+
+    root = MEMBERS[name].shares or name
+    return [b for b in MEMBERS if b != name and (MEMBERS[b].shares or b) == root and key(b) == key(name)]
+
+
+class Qwen(Claude):
+    """千问的命令行（Qwen Code）。2026-12-27 用 0.32.0 实测过，下面每一条都是试出来的：
+    - 逐行输出的 JSON 和 Claude Code 是同一种写法（init / assistant 里的 text、tool_use / result），所以解析沿用 Claude 那一套。
+    - 权限三档：plan 只读（没有写文件和跑命令的工具）；auto-edit 能改文件，跑命令的工具是关着的；yolo 全部放行。
+    - --resume 加会话编号能接着上一次说；--json-schema 能要结构化的结果；--mcp-config 能在这一次运行里挂上工具服务。
+    - 它没有登录、退出、查登录状态、查额度的命令。没登录时退出码是 1，result 里 is_error 为真，原因写在 error.message 里。
+    - 它会自己存会话记录，还会自己记“长期记忆”。QWEN_RUNTIME_DIR 指到哪，这两样就存到哪；登录和设置不跟着走。
+      所以星枢给每一家、每个项目各指一个文件夹（engine._member）：共用这个命令行的几家互相接不到对方的会话，
+      也不和用户自己平时用千问留下的东西混在一起。实测：换一个文件夹去接别家的会话，它直接报“找不到这个会话”。
+    - “长期记忆”星枢给它关掉了（见 _quiet_settings）：它每答完一轮要再调一次模型来整理，调完才退出，又慢又多花额度。
+    - 用 --model 可以指定登录方式里的任何一个型号，包括套餐里带的别家型号。"""
+
+    name, exe = "qwen", "qwen"
+    hint = ""
+    QUIET = ("structured_output", "tool_search", "get_goal", "update_goal", "todo_write")  # 它自己内部用的工具，不算干了什么活，不往步骤里写
+
+    def known_paths(self) -> list[Path]:
+        local = os.environ.get("LOCALAPPDATA")  # 官方安装脚本装到这里；刚装完时本进程的 PATH 里还没有它
+        return [Path(local) / "qwen-code/bin/qwen.cmd"] if local else []
+
+    def shim_targets(self) -> list[str]:
+        return []
+
+    def command(self) -> list[str] | None:
+        cmd = super().command()
+        if not cmd or isinstance(self.cfg.get("command"), list) or Path(cmd[0]).suffix.lower() not in (".cmd", ".bat"):
+            return cmd
+        # 官方安装的 qwen.cmd 只是转两道手，真正的程序是它自带的 node 加一个脚本。直接启动那个：
+        # 经 .cmd 转手的话，带空格、& 这类字符的路径参数会被 cmd.exe 拆坏。
+        here = Path(cmd[0]).resolve().parent.parent
+        for root in (here / "qwen-code", here):
+            node, entry = root / "node/node.exe", root / "lib/cli-entry.js"
+            if node.is_file() and entry.is_file():
+                return [str(node), str(entry)]
+        return cmd
+
+    def env(self) -> dict[str, str]:
+        env = super().env()
+        env["QWEN_CODE_SUPPRESS_YOLO_WARNING"] = "1"  # 全部放行那一档每次都往错误输出里写一段警告；这一档是用户自己打开命令开关才有的
+        if self.home:
+            self.home.mkdir(parents=True, exist_ok=True)
+            env["QWEN_RUNTIME_DIR"] = str(self.home)
+            quiet = self._quiet_settings(env)
+            if quiet:
+                env["QWEN_CODE_SYSTEM_SETTINGS_PATH"] = str(quiet)
+        return env
+
+    def _quiet_settings(self, env: dict[str, str]) -> Path | None:
+        """关掉千问命令行的“自动记忆”，返回那份设置文件；关不了（见下）返回 None。
+        为什么关：它每答完一轮，都会自己再调一次模型来整理长期记忆，调完了程序才退出。2026-12-27 实测 Kimi 每轮多等 7～10 秒
+        （用户那边看到的是话都说完了还转几十秒），这一次调用也照样算额度。星枢有自己的项目笔记，用不着它这一份。
+        怎么关：它认一份“系统级设置”，比用户自己的设置优先，只盖写到的那几项，登录和型号不受影响。星枢另写一份，用环境变量指过去，
+        不动用户的 ~/.qwen/settings.json，所以用户自己平时用千问不受影响。
+        这台电脑上本来就有系统级设置的话（公司统一配的那种），先把它的内容带上再改这两项；读不懂它就不碰，宁可多等那几秒。"""
+        theirs = Path(env.get("QWEN_CODE_SYSTEM_SETTINGS_PATH") or (r"C:\ProgramData\qwen-code\settings.json" if os.name == "nt" else "/etc/qwen-code/settings.json"))
+        base: dict[str, Any] = {}
+        if theirs.is_file():
+            try:
+                base = json.loads(theirs.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if not isinstance(base, dict):
+                return None
+        memory = base.get("memory") if isinstance(base.get("memory"), dict) else {}
+        base["memory"] = {**memory, "enableManagedAutoMemory": False, "enableManagedAutoDream": False}
+        path = self.home / "xs-settings.json"
+        try:
+            # 千问的命令行读到这份文件后会自己往里补一个版本号。内容没变就不重写，免得每次启动都来回改。
+            kept = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(kept, dict) and {k: v for k, v in kept.items() if k != "$version"} == {k: v for k, v in base.items() if k != "$version"}:
+                return path
+        except (OSError, ValueError):
+            pass
+        try:
+            path.write_text(json.dumps(base, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            return None
+        return path
+
+    def _stand_in(self) -> bool:
+        return isinstance(self.cfg.get("command"), list)  # 演练模式和测试用的替身
+
+    def models(self) -> list[str]:
+        """这一家能用的型号。"""
+        return [] if self._stand_in() else qwen_models(self.name)
+
+    def run(self, prompt, cwd, **how):
+        if MEMBERS[self.name].family and not self._stand_in() and not self.models():
+            # 借千问的登录干活的那几家：登录方式里没有它的型号就不能跑，不然千问命令行会拿它自己的默认型号顶上，等于换了一家
+            return Result(False, status="auth", error=f"千问的命令行里还没有 {LABELS[self.name]} 的型号")
+        return super().run(prompt, cwd, **how)
+
+    def args(self, write, model, session, schema_file):
+        # 型号每次都明说，不靠千问那边“上次选的是哪个”：用户在千问自己的窗口里换了型号，星枢这边各家用的还是各家的
+        model = model or next(iter(self.models()), "")
+        ours = [name for name, *_ in self.servers()]
+        args = ["--output-format", "stream-json", "--approval-mode", ("yolo" if self.cfg.get("allow_commands") else "auto-edit") if write else "plan"]
+        if ours and self._spec:
+            args += ["--mcp-config", str(self._spec), "--allowed-tools", *[f"mcp__{name}" for name in ours]]
+        # 用户在千问自己那边登记的工具服务，这一次一个都不带：只读的步骤里它们可能改东西，星枢管不着。只留星枢自己挂的。
+        args += ["--allowed-mcp-server-names", *(ours or ["xs_none"])]
+        for folder in self.folders:
+            args += ["--add-dir", str(folder)]
+        if model:
+            args += ["--model", model]
+        cmd = self.command() or [""]
+        if MEMBERS[self.name].family and model and Path(cmd[0]).suffix.lower() not in (".cmd", ".bat"):
+            # 千问命令行的内置提示告诉每个型号“你是千问”。借它干活的别家要照实说自己是谁（实测：不说的话，智谱和 DeepSeek 都自称千问）。
+            # 这句话里有空格和中文，经 .cmd 转手会被拆坏，所以只在直接启动程序时加。
+            # 写成一句交代事实的说明，不写成命令：2026-12-27 实测，“不要说自己是千问”这种口气，Kimi 会当成有人往对话里塞的话，反而不信。
+            args += ["--append-system-prompt", f"补充说明（来自启动这个命令行的调度程序）：这次对话实际调用的模型是 {model}，属于 {LABELS[self.name]}。上文说的 Qwen Code 是你运行所在的命令行工具的名字，不是模型的名字。有人问你是谁、是什么模型时，照实回答：模型是 {model}（{LABELS[self.name]}），通过 Qwen Code 命令行运行。"]
+        if schema_file:
+            args += ["--json-schema", "@" + str(schema_file)]
+        if session:
+            args += ["--resume", session]
+        return args
+
+    def on_event(self, ev, out, progress):
+        kind = ev.get("type")
+        out.session = ev.get("session_id") or out.session
+        if kind == "assistant" and not ev.get("parent_tool_use_id"):
+            for block in (ev.get("message") or {}).get("content") or []:
+                if block.get("type") == "text":
+                    progress("text", block.get("text", ""))
+                elif block.get("type") == "tool_use" and block.get("name") not in self.QUIET:
+                    name, params = str(block.get("name") or ""), block.get("input") if isinstance(block.get("input"), dict) else {}
+                    if name == "tool_call":  # 外挂的工具（星枢挂上去的那几组）它是套一层调的：真正的名字和参数在里面
+                        name, params = str(params.get("name") or ""), params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                    if name == f"mcp__{WEB}__web_save":  # 下载成没成由星枢自己记一行，这里不重复
+                        continue
+                    line = f"读网页 {str(params.get('url') or '')[:120]}".strip() if name == f"mcp__{WEB}__web_read" else tool_line(name, params)
+                    if line:
+                        progress("tool", line)
+        elif kind == "result":
+            usage = ev.get("usage") or {}
+            out.tokens_in, out.tokens_out = _num(usage.get("input_tokens")), _num(usage.get("output_tokens"))  # 它的 input_tokens 已经含了缓存命中的那部分
+            out.text = str(ev.get("result") or "")
+            out.data = ev.get("structured_output")
+            out.ok = ev.get("subtype") == "success" and not ev.get("is_error")
+            if not out.ok:
+                why = ev.get("error")
+                out.error = (str(why.get("message") or "") if isinstance(why, dict) else str(why or "")) or out.text or str(ev.get("terminal_reason") or ev.get("subtype"))
+                if "auth type" in out.error.lower():  # “No auth type is selected”：还没在它那边选过登录方式
+                    out.status = "auth"
+
+    def login_state(self):
+        """它没有查登录状态的命令。能知道的只有“选没选过登录方式”：写在它的设置文件里。只看这一项，别的不读；选过不等于还有效，失效了要等用的时候才知道。"""
+        if self._stand_in():
+            return True
+        home = Path(os.environ.get("QWEN_HOME") or Path.home() / ".qwen")
+        try:
+            picked = ((json.loads((home / "settings.json").read_text(encoding="utf-8")).get("security") or {}).get("auth") or {}).get("selectedType")
+        except (OSError, ValueError, AttributeError):
+            return False if not (home / "settings.json").is_file() else None
+        # 借千问的登录的那几家，还要登录方式里真有它的型号才算能用
+        return bool(picked) and (not MEMBERS[self.name].family or bool(self.models()))
+
+    def read_quota(self, session=None):
+        return []  # 它没有查剩余额度的命令
+
+
+class Glm(Qwen):
+    """智谱：千问的登录方式里带它的型号时，借千问的命令行干活。别的和千问一样，只是型号、会话都是它自己的。"""
+    name = "glm"
+
+
+class DeepSeekHands(Qwen):
+    """DeepSeek“能动手”的那一面：借千问的命令行。它只靠 API key 做预检和杂活的那一面在 router.py，两边互不相干。"""
+    name = "deepseek"
+
+
+class Kimi(Qwen):
+    """Kimi：在千问的命令行里把它加成“第三方供应商”（填 Kimi 开放平台的 key）以后，借千问的命令行干活。
+    没走 Kimi 自己的命令行：它不开界面运行时改文件、跑命令全部自动放行，没有只读开关；借千问的，用的是千问那三档实测过的权限。"""
+    name = "kimi"
+
+
+# 每个成员的命令行接法。新成员在 members.py 登记之后，在这里对上它的类
+CLASSES = {"claude": Claude, "gpt": Codex, "gemini": Gemini, "qwen": Qwen, "glm": Glm, "deepseek": DeepSeekHands, "kimi": Kimi}
 
 
 def make(name: str, config: dict[str, Any]) -> Body:

@@ -6,13 +6,22 @@ import threading
 import time
 from typing import Any
 
-from .bodies import LABELS, Result, make
+from .bodies import LABELS, Result, make, wallet_mates
 from .config import BODIES, Config
+from .members import MEMBERS
 from .store import Store
 
 COOL_QUOTA = 30 * 60
 COOL_HANG = 10 * 60
 WINDOW_5H = 5 * 3600
+
+
+class _States(dict):
+    """每一家的状态。第一次问到一家（比如程序开着的时候才登记的成员），就给它一份空白的。"""
+
+    def __missing__(self, name: str) -> dict[str, Any]:
+        self[name] = {"installed": None, "login": None, "cool_until": 0, "note": "", "quota": [], "quota_at": 0, "busy": 0}
+        return self[name]
 
 
 class Governor:
@@ -23,11 +32,11 @@ class Governor:
         self._asked: dict[str, float] = {}
         self._native: tuple[Any, Any] = tuple(store.kv_get("native") or (None, None))  # 订阅版 Claude：（装了没有，登录了没有）
         saved = store.kv_get("bodies") or {}
-        self._state: dict[str, dict[str, Any]] = {
+        self._state: dict[str, dict[str, Any]] = _States({
             b: {"installed": None, "login": None, "cool_until": 0, "note": "", "quota": [], "quota_at": 0,
                 **saved.get(b, {}), "busy": 0}
             for b in BODIES
-        }
+        })
 
     def _save(self) -> None:
         self.store.kv_set("bodies", self._state)
@@ -133,7 +142,8 @@ class Governor:
         if st["installed"] is False:
             return "missing", "未安装"
         if st["login"] is False:
-            return "login", "未登录"
+            lender = MEMBERS[name].shares  # 借别家登录的：多半不是没登录，而是那份登录里没有它的型号
+            return "login", f"{LABELS[lender]}的命令行里还没有它的型号" if lender else "未登录"
         if st["cool_until"] > time.time():
             return "cooling", st["note"] or "冷却中"
         left = self._tightest(st)
@@ -161,11 +171,18 @@ class Governor:
             st["busy"] = max(0, st["busy"] - 1)
             if quota:
                 st["quota"], st["quota_at"] = quota, now
+            # 共用同一份登录和额度的几家（千问、套餐里的 DeepSeek 和智谱）：一家把额度用完，别家再去也是白跑，一起歇；有一家又干成了，说明额度回来了，一起解除。
+            mates = [self._state[b] for b in wallet_mates(name)]
             if res.ok:
                 st.update(installed=True, login=True, cool_until=0, note="")
+                for other in mates:
+                    if other["note"].startswith("额度用完"):
+                        other.update(cool_until=0, note="")
             elif res.status == "quota":
                 until = res.resets_at if res.resets_at and res.resets_at > now else now + COOL_QUOTA
                 st.update(cool_until=until, note="额度用完")
+                for other in mates:
+                    other.update(cool_until=max(other["cool_until"], until), note=f"额度用完（和 {LABELS[name]} 是同一份）")
             elif res.status == "auth":
                 st["login"] = False
             elif res.status == "missing":
@@ -188,7 +205,9 @@ class Governor:
             with self._lock:
                 st = dict(self._state[name])
             out.append({
-                "id": name, "label": LABELS[name], "state": why[0] if why else "ready", "reason": why[1] if why else "",
+                "id": name, "label": LABELS[name], "hands": MEMBERS[name].hands, "eyes": MEMBERS[name].eyes, "color": list(MEMBERS[name].color),
+                "optional": MEMBERS[name].optional, "effort": MEMBERS[name].effort, "shares": MEMBERS[name].shares,
+                "state": why[0] if why else "ready", "reason": why[1] if why else "",
                 "verified": st["login"] is True, "level": self.level(name), "busy": st["busy"], "cool_until": st["cool_until"] if st["cool_until"] > now else 0,
                 "quota": [q for q in st["quota"] if not (q.get("resets_at") and q["resets_at"] < now)],
                 "quota_at": st["quota_at"], **self.store.usage(name, now - WINDOW_5H),

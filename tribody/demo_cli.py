@@ -126,6 +126,7 @@ def main():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     who, args = sys.argv[1], sys.argv[2:]
+    speaks = "claude" if who in ("qwen", "glm", "deepseek", "kimi") else who  # 千问命令行（还有借它干活的智谱、DeepSeek）的输出和 Claude Code 是同一种写法，替身照着演
     if args[:2] == ["auth", "status"]:
         return print(json.dumps({"loggedIn": True}))
     if "/usage" in args:
@@ -158,7 +159,7 @@ def main():
         print("这不是 JSON")
         return None
     message = {"quota": "You've hit your usage limit", "auth": "Not logged in · Please run /login"}.get(fault, "")
-    if who == "claude":
+    if speaks == "claude":
         emit({"type": "system", "subtype": "init", "session_id": session})
     elif who == "gpt":
         emit({"type": "thread.started", "thread_id": session})
@@ -168,7 +169,7 @@ def main():
     if fault == "hang":
         time.sleep(600)
     if message:
-        if who == "claude":
+        if speaks == "claude":
             emit({"type": "result", "subtype": "success", "is_error": True, "result": message, "session_id": session})
         elif who == "gpt":
             emit({"type": "turn.failed", "error": {"message": message}})
@@ -177,7 +178,7 @@ def main():
         sys.exit(1)
 
     task = (re.search(r"\[TRIBODY:(\w+)\]", prompt) or [None, "answer"])[1]
-    if who == "claude":
+    if speaks == "claude":
         emit({"type": "assistant", "session_id": session, "message": {"content": [
             {"type": "tool_use", "name": "Read", "input": {"file_path": "README.md"}}]}})
     elif who == "gpt":
@@ -185,7 +186,7 @@ def main():
     time.sleep(pause)
     text, data = respond(who, task, prompt)
     body = text or json.dumps(data, ensure_ascii=False)
-    if who == "claude":
+    if speaks == "claude":
         emit({"type": "assistant", "session_id": session, "message": {"content": [{"type": "text", "text": body}]}})
         done = {"type": "result", "subtype": "success", "is_error": False, "result": body, "session_id": session,
                 "usage": {"input_tokens": 1200, "output_tokens": 300}}
