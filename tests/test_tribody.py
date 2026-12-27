@@ -149,11 +149,55 @@ class BuildFlow(Base):
         self.assertIn("gemini", {s["body"] for s in run["steps"] if s["role"] == "review" and s["status"] == "done"})
 
     def test_failing_check_is_never_a_pass(self):
+        self.app.config.update({"workflow": {"takeover": False}})
         run = self.wait(self.build(check="git no-such-command"), "ready")
         self.assertEqual(run["verdict"], "open_issues")
         self.assertEqual(sum(s["title"] == "返工" for s in run["steps"]), 1)
         self.assertEqual([s["title"] for s in run["steps"] if s["role"] == "review"],
                          ["逻辑审查", "需求审查", "最后审查 · 逻辑", "最后审查 · 需求"], "返工一次后直接最后审查")
+
+    def test_another_vendor_takes_over_once_before_giving_up(self):
+        """返工后审查还是没过：交给用户之前，换写代码顺位里的下一家接手再改一次，只换这一次。"""
+        run = self.wait(self.build(check="git no-such-command"), "ready")
+        builds = [(s["title"], s["body"]) for s in run["steps"] if s["role"] == "build"]
+        self.assertEqual(builds, [("动手", "claude"), ("返工", "claude"), ("接手返工", "gpt")])
+        self.assertEqual((run["verdict"], run["builder"]), ("open_issues", "gpt"), "接手以后还是没过，这才交给用户")
+        self.assertEqual([s["title"] for s in run["steps"] if s["role"] == "review"],
+                         ["逻辑审查", "需求审查", "最后审查 · 逻辑", "最后审查 · 需求", "最后审查 · 逻辑", "最后审查 · 需求"], "接手改完再审一次，然后不再换")
+        last = [s["body"] for s in run["steps"] if s["role"] == "review"][-2:]
+        self.assertNotIn("gpt", last, "接手的人不审自己改的")
+        named = self.wait(self.build(check="git no-such-command", body="claude"), "ready")  # 用户点名让 Claude 写：不换人
+        self.assertEqual([s["title"] for s in named["steps"] if s["role"] == "build"], ["动手", "返工"])
+        self.fake(gpt="quota", gemini="quota")  # 没有别家可换：照旧直接交给用户
+        alone = self.wait(self.build(check="git no-such-command"), "ready")
+        self.assertNotIn("接手返工", [s["title"] for s in alone["steps"]])
+
+    def test_host_reads_the_strengths_the_user_wrote(self):
+        cfg = self.app.config
+        self.assertIn("数学", prompts.forte("gpt", cfg.get()["bodies"]["gpt"]))
+        self.assertIn("不适合：日常的问答和杂事", prompts.forte("claude", cfg.get()["bodies"]["claude"]))
+        cfg.update({"bodies": {"gpt": {"good": "  写界面，  审美好 ", "bad": "长文档"}}})
+        self.assertEqual(prompts.forte("gpt", cfg.get()["bodies"]["gpt"]), "写界面， 审美好。不适合：长文档")
+        cfg.update({"bodies": {"gpt": {"good": "", "bad": ""}}})
+        self.assertEqual(prompts.forte("gpt", cfg.get()["bodies"]["gpt"]), prompts.FORTE["gpt"], "两格都留空就用自带的说法")
+        with self.assertRaises(ValueError):
+            cfg.update({"bodies": {"gpt": {"good": "长" * 121}}})
+        with self.assertRaises(ValueError):
+            cfg.update({"workflow": {"takeover": "yes"}})
+
+    def test_findings_both_reviewers_point_at_come_first(self):
+        ranked = Engine._rank([{"by": "gpt", "severity": "minor", "file": "a.py", "line": 10, "issue": "A"}, {"by": "gpt", "severity": "major", "file": "b.py", "line": 40, "issue": "B"},
+                               {"by": "gemini", "severity": "major", "file": "./B.py", "line": 43, "issue": "C"}, {"by": "gemini", "severity": "blocker", "file": "c.py", "line": 0, "issue": "D"},
+                               {"by": "gpt", "severity": "minor", "file": "c.py", "line": 0, "issue": "E"}, {"by": "gpt", "severity": "major", "file": "b.py", "line": 60, "issue": "F"}])
+        self.assertEqual([(f["issue"], f.get("also_by")) for f in ranked], [("B", ["gemini"]), ("C", ["gpt"]), ("D", None), ("F", None), ("A", None), ("E", None)],
+                         "两位都指到的排最前，其余按严重程度；没给行号的、隔得远的不算同一处")
+        self.assertEqual(Engine._rank([{"by": "gpt", "severity": "major", "file": "a.py", "line": 3, "issue": "X"}, {"by": "gpt", "severity": "minor", "file": "a.py", "line": 4, "issue": "Y"}])[0].get("also_by"), None, "同一位审查者自己提的两条不算")
+        said = prompts.fix("任务", None, "审查意见：[]", "")
+        self.assertIn("also_by", said)
+        self.assertIn("先到代码里核实", said)
+        self.assertIn("你是来接手的主笔", prompts.fix("任务", None, "审查意见：[]", "", takeover=True))
+        run = self.wait(self.build(), "ready")  # 演练里两位审查者指的都是 bill.py 第 3 行
+        self.assertEqual(run["verdict"], "pass")
 
     def test_check_leftovers_are_not_in_the_diff(self):
         run = self.wait(self.build(check="echo x> leftover.txt"), "ready")
@@ -1186,7 +1230,7 @@ class PluginTools(Base):
         self.assertTrue(args[args.index("--allowedTools") + 1].endswith(",mcp__xs_browser,mcp__xs_plugins"))
         claude.browser = None
         write = claude.args(True, "", None, None)
-        self.assertEqual(write[write.index("--allowedTools") + 1], "mcp__xs_plugins", "写代码那一步只多放行插件这一组")
+        self.assertEqual(write[write.index("--allowedTools") + 1], "WebSearch,WebFetch,mcp__xs_plugins", "写代码那一步只多放行上网和插件这一组")
         claude.detach()
         gpt = Codex(DEFAULTS["bodies"]["gpt"])
         gpt.__dict__.update(both)
@@ -1331,6 +1375,9 @@ class Adapters(unittest.TestCase):
         cfg = DEFAULTS["bodies"]
         claude = Claude(cfg["claude"]).args(False, "", None, None)
         self.assertIn("WebSearch,WebFetch", claude[claude.index("--tools") + 1])
+        doing = Claude(cfg["claude"]).args(True, "", None, None)  # 用户单独 @ 它时走的是可写的这一步，上网也得放行
+        self.assertEqual(doing[doing.index("--allowedTools") + 1], "WebSearch,WebFetch")
+        self.assertNotIn("Bash", " ".join(doing))
         for write, session in ((False, None), (True, None), (True, "abc")):
             gpt = Codex(cfg["gpt"]).args(write, "", session, None)
             self.assertEqual(gpt[gpt.index("--web-search") + 1], "live")
@@ -2585,6 +2632,193 @@ class Router(Base):
         run = self.wait(rid, "idle")
         self.assertEqual([(s["role"], s["title"], s["body"]) for s in run["steps"]], [("route", "预检", "deepseek"), ("host", "主持", "gemini")], "它填的不是上一轮回答的那一家，不算，照常交给主持人")
         self.assertEqual(run["steps"][0]["data"]["to"], [])
+
+    def chores(self):
+        """假的 DeepSeek：记笔记和写摘要各回一段认得出来的话，别的照常。"""
+        def reply(body):
+            text = body["messages"][0]["content"]
+            if "[TRIBODY:note]" in text:
+                return self.note_reply
+            if "[TRIBODY:compact]" in text:
+                return 200, "## 摘要\n- DeepSeek 写的摘要：暗号是蓝鲸，所有金额用分。"
+            return 200, {"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}
+
+        self.reply, self.note_reply = reply, (200, "## 目标\n- DeepSeek 记下了：做一个平分账单的函数。")
+        self.enable()
+
+    def notes_soon(self, text):
+        end = time.time() + 30
+        while time.time() < end:
+            if text in self.eng.notes.read(str(self.repo)):
+                return
+            time.sleep(0.05)
+        self.fail(f"笔记里一直没有出现：{text}，现在是：{self.eng.notes.read(str(self.repo))[:80]}")
+
+    def calls(self):
+        return [(x["body"], x["role"]) for x in self.app.store.recent_calls(300)]
+
+    def test_deepseek_takes_the_note_taking(self):
+        """记项目笔记是纯文字的活：有 key 就交给 DeepSeek，三家一家都不叫。"""
+        self.chores()
+        self.app.config.update({"workflow": {"memory": True}})
+        self.wait(self.build(), "ready")
+        self.notes_soon("DeepSeek 记下了")
+        self.assertIn(("deepseek", "note"), self.calls())
+        self.assertEqual([c for c in self.calls() if c[1] == "note" and c[0] != "deepseek"], [], "没有哪一家模型为笔记花额度")
+        sent = next(b for _, b in self.seen if isinstance(b, dict) and "[TRIBODY:note]" in b["messages"][0]["content"])
+        self.assertEqual((sent["max_tokens"], "response_format" in sent, sent["thinking"]), (4000, False, {"type": "disabled"}))
+
+    def test_three_vendors_still_do_it_when_deepseek_cannot(self):
+        self.chores()
+        self.app.config.update({"workflow": {"memory": True}})
+        self.note_reply = (500, {})  # DeepSeek 这次没写成：照旧由三家来记
+        self.wait(self.build(), "ready")
+        self.notes_soon("替身记下了")
+        self.assertTrue(self.eng.deepseek.ready(), "杂活没做成不让它歇着，免得连判断意图也停了")
+        self.assertIn("note", [role for body, role in self.calls() if body != "deepseek"])
+
+    def test_chores_can_be_switched_off_and_have_a_size_limit(self):
+        self.chores()
+        self.app.config.update({"workflow": {"memory": True, "deepseek_chores": False}})
+        self.wait(self.build(), "ready")
+        self.notes_soon("替身记下了")
+        self.assertFalse(any(isinstance(b, dict) and "[TRIBODY:note]" in b["messages"][0]["content"] for _, b in self.seen), "关掉以后对话内容不发给 DeepSeek")
+        self.app.config.update({"workflow": {"deepseek_chores": True}})
+        self.note_reply = (200, "好的，这是一段足够长、可以当作结果的话。")
+        before = len(self.seen)
+        text = self.eng._chore("[TRIBODY:note] 我的 key 是 sk-abcdefghijklmnopqrstuvwxyz012345，记一下", "note", "r", 100, 10)
+        self.assertEqual(text, "好的，这是一段足够长、可以当作结果的话。")
+        sent = self.seen[-1][1]["messages"][0]["content"]
+        self.assertNotIn("sk-abcdefghijklmnop", sent)
+        self.assertIn("（密钥已隐去）", sent)
+        with mock.patch.object(Engine, "CHORE_LIMIT", 5):
+            self.assertEqual(self.eng._chore("[TRIBODY:note] " + "长" * 200, "note", "r", 100, 10), "", "太长的不发给它")
+        self.assertEqual(len(self.seen), before + 1)
+        with self.assertRaises(ValueError):
+            self.app.config.update({"workflow": {"deepseek_chores": "on"}})
+
+    def test_deepseek_writes_the_summary_of_a_long_talk(self):
+        self.chores()
+        self.app.config.update({"workflow": {"compact_tokens": 1000}})
+        rid = self.eng.create("solo", "最初的要求：暗号是蓝鲸，所有金额用分。", options={"body": "claude"})["id"]
+        self.wait(rid, "idle")
+        for n in (2, 3, 4):
+            self.eng.send(rid, "solo", f"第{n}轮的补充" + "补" * 600, {"body": "claude"})
+            self.wait(rid, "idle")
+        self.eng.send(rid, "solo", "暗号是什么？", {"body": "gemini"})
+        self.wait(rid, "idle")
+        run = self.eng.get(rid)
+        self.assertEqual(run["digest"]["how"], "model")
+        self.assertIn("DeepSeek 写的摘要", run["digest"]["text"])
+        step = next(s for t in run["turns"] for s in t["steps"] if s["role"] == "compact")
+        self.assertEqual((step["body"], step["status"]), ("deepseek", "done"))
+        self.assertIn(("deepseek", "compact"), self.calls())
+        self.assertEqual([c for c in self.calls() if c[1] == "compact" and c[0] != "deepseek"], [])
+        self.assertIn("第2轮的补充", Path(run["digest"]["file"]).read_text(encoding="utf-8"), "原文照旧另存着")
+
+    def test_saying_go_at_the_plan_starts_the_work(self):
+        """停在计划上时说“可以开工了”：DeepSeek 认出这是同意，直接开工，不再多出一版计划。"""
+        self.enable()
+        asked = []
+
+        def reply(body):
+            text = body["messages"][0]["content"]
+            if "[TRIBODY:go]" in text:
+                asked.append(text)
+                return 200, {"go": self.go, "reason": "同意开工" if self.go else "要改计划"}
+            return 200, {"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}
+
+        self.reply, self.go = reply, False
+        rid = self.eng.create("build", "写一个平分账单的函数", str(self.repo))["id"]
+        self.wait(rid, "waiting_plan")
+        plans = lambda: [s["title"] for s in self.eng.get(rid)["turns"][-1]["steps"] if s["role"] == "plan"]
+        first = plans()
+        self.eng.send(rid, "auto", "金额改成用元")  # DeepSeek 说不是同意：照这句话改一版计划，继续等确认
+        self.wait(rid, "waiting_plan")
+        self.assertEqual(len(plans()), len(first) + 1, "多了一版计划")
+        self.go = True
+        self.eng.send(rid, "auto", "可以开工了")
+        run = self.wait(rid, "ready")
+        self.assertEqual(len(plans()), len(first) + 1, "没有再多出一版计划")
+        self.assertIn("build", [s["role"] for s in run["steps"]])
+        self.assertIn("可以开工了", [s["text"] for s in run["steps"] if s["role"] == "user"], "你说的话照样留在对话里")
+        self.assertEqual(len(asked), 2)
+        self.assertIn("用户说：\n可以开工了", asked[-1])
+        self.assertNotIn(str(self.repo), asked[-1])
+
+    def test_without_deepseek_only_plain_words_start_the_work(self):
+        said = lambda text: bool(Engine._GO.match(re.sub(r"[\s，,。.!！~～]", "", text)))
+        for yes in ("可以", "可以开工了", "好", "好的，开始吧", "行", "没问题", "开工", "按计划开工", "那就照这个计划来吧", "ok", "同意", "就这样", "可以了"):
+            self.assertTrue(said(yes), yes)
+        for no in ("不行", "先别开工", "可以改一下吗", "可以，不过把函数名改一下", "再加一个测试", "为什么用 divmod", "金额改成用元", "等一下", "开工前先侦察一下"):
+            self.assertFalse(said(no), no)
+        rid = self.eng.create("build", "写一个平分账单的函数", str(self.repo))["id"]
+        self.wait(rid, "waiting_plan")
+        self.eng.send(rid, "auto", "可以开工了")
+        run = self.wait(rid, "ready")
+        self.assertEqual((sum(s["role"] == "plan" and "第" in s["title"] for s in run["steps"]), self.seen), (0, []), "没有重做计划，也没去问 DeepSeek")
+
+    def test_saying_apply_applies_without_any_model(self):
+        """有改动等着拍板时说一句“写进去吧”：DeepSeek 认出这是在说应用，星枢自己应用，三家模型一家都不叫。"""
+        self.enable()
+        asked = []
+
+        def reply(body):
+            text = body["messages"][0]["content"]
+            if "[TRIBODY:apply]" in text:
+                asked.append(text)
+                return 200, {"apply": self.say, "reason": "让写进项目" if self.say else "还在问"}
+            return 200, {"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}
+
+        self.reply, self.say = reply, False
+        rid = self.build()
+        self.wait(rid, "ready")
+        self.assertFalse((self.repo / "bill.py").exists())
+        calls = lambda: sum(self.app.store.calls_since(b, 0) for b in BODIES)
+        self.eng.send(rid, "auto", "应用了会怎样")  # DeepSeek 说不是：照常交给模型去答，项目不动
+        run = self.wait(rid, "ready")
+        self.assertEqual((len(asked), run["turns"][-1]["mode"], (self.repo / "bill.py").exists()), (1, "solo", False))
+        before, self.say = calls(), True
+        self.eng.send(rid, "auto", "那就这样，写进去吧")
+        run = self.wait(rid, "idle")
+        turn = run["turns"][-1]
+        self.assertTrue((self.repo / "bill.py").is_file(), "写进项目了")
+        self.assertEqual((turn["mode"], calls() - before), ("apply", 0), "没有叫任何一家模型")
+        self.assertIn("已经应用到你的项目", turn["result"])
+        self.assertIn("- bill.py", turn["result"])
+        self.assertEqual([(s["role"], s["body"], s["data"]) for s in turn["steps"]], [("route", "deepseek", {"apply": True})])
+        self.assertEqual([t["outcome"] for t in run["turns"] if t["changed"]], ["applied"], "记在做出改动的那一轮上，和点按钮一样")
+        self.assertIn("用户说：\n那就这样，写进去吧", asked[-1])
+        for hidden in (str(self.repo), "bill.py", "split"):
+            self.assertNotIn(hidden, asked[-1], "只给它用户的原话，文件名和内容都不给")
+        self.eng.send(rid, "auto", "帮我应用")  # 已经没有待定的改动了：不问这件事，照常处理
+        self.wait(rid, "idle")
+        self.assertEqual(len(asked), 2)
+
+    def test_without_deepseek_only_plain_words_apply(self):
+        """没配 DeepSeek：只认很直白的几种说法，带否定和疑问的不算。"""
+        said = lambda text: bool(Engine._APPLY.match(re.sub(r"[\s，,。.!！~～]", "", text)))
+        for yes in ("应用", "帮我应用", "那帮我应用即可", "应用吧", "好的，应用到项目", "那就直接应用", "请帮我应用一下", "应用到我的项目里吧"):
+            self.assertTrue(said(yes), yes)
+        for no in ("先别应用", "不要应用", "应用了会怎样", "怎么应用", "应用之后要提交吗", "把颜色改一下再应用", "应用程序打不开", "可以", "好的", "丢弃"):
+            self.assertFalse(said(no), no)
+        rid = self.build()
+        self.wait(rid, "ready")
+        self.eng.send(rid, "auto", "@Gemini 那帮我应用即可")
+        run = self.wait(rid, "idle")
+        self.assertEqual((run["turns"][-1]["mode"], (self.repo / "bill.py").is_file(), self.seen), ("apply", True, []), "没有 key 就不去问 DeepSeek")
+        self.assertEqual(run["turns"][-1]["steps"][0]["body"], "")
+
+    def test_apply_by_word_reports_a_conflict_and_touches_nothing(self):
+        rid = self.build()
+        self.wait(rid, "ready")
+        (self.repo / "bill.py").write_text("我自己先写了一份\n", encoding="utf-8")  # 项目里同一个位置已经有了别的东西
+        self.eng.send(rid, "auto", "应用")
+        run = self.wait(rid, "ready")
+        self.assertEqual(run["turns"][-1]["mode"], "apply")
+        self.assertIn("没能应用", run["turns"][-1]["result"])
+        self.assertEqual((self.repo / "bill.py").read_text(encoding="utf-8"), "我自己先写了一份\n")
+        self.assertEqual([t["outcome"] for t in run["turns"] if t["changed"]], [None], "改动还在，可以存为分支")
 
     def test_key_is_encrypted_and_never_shown(self):
         self.eng.deepseek.save(f"  {self.KEY}\n")

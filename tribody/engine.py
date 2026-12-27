@@ -305,13 +305,44 @@ class Engine:
         with self._lock:
             run = self._run(run_id)
             msg = self._message(mode, text, run["workspace"], options, files)
-            if run["status"] == "waiting_plan":
-                self._answer_plan(run, "revise", prompts.with_files(msg["prompt"], msg["files"]), msg["text"])
-            elif run["status"] in LIVE:
-                run["queue"].append(msg)
-                self._touch(run)
+            if run["status"] != "waiting_plan":
+                return self._take(run, msg)
+        # 停在计划上等确认：这句话要么是同意开工，要么是让它改计划。是哪一种要问 DeepSeek，不能占着锁等它。
+        go = self._means_go(run_id, msg)
+        with self._lock:
+            run = self._run(run_id)
+            if run["status"] != "waiting_plan":  # 这半秒里用户点了按钮或者停掉了：这句话就按平常的一条消息处理
+                return self._take(run, msg)
+            if go:
+                self._answer_plan(run, "approve", "", msg["text"])
             else:
-                self._begin(run, msg)
+                self._answer_plan(run, "revise", prompts.with_files(msg["prompt"], msg["files"]), msg["text"])
+
+    def _take(self, run: dict[str, Any], msg: dict[str, Any]) -> None:
+        """平常的一条消息：正忙就排队，闲着就开始。调用者持有锁。"""
+        if run["status"] in LIVE:
+            run["queue"].append(msg)
+            self._touch(run)
+        else:
+            self._begin(run, msg)
+
+    # 没有 DeepSeek 可问时的土办法：只认很短、很直白的同意，带修改、否定和疑问的一律不算
+    _GO = re.compile(r"^(那|那就)?(可以|好的?|行|没问题|ok|嗯|同意|就这样|就这么办|go)?了?(那|那就)?((按|照)(这个|这份)?计划)?(可以)?(开工|开始|动手|来|做|干)?(吧|了|啦)?$", re.I)
+
+    def _means_go(self, run_id: str, msg: dict[str, Any]) -> bool:
+        """计划等确认时用户说的这句话，是不是就是同意开工（“可以开工了”“好，开始吧”），而不是要改计划。
+        由 DeepSeek 来认，只给它用户这句话；没配它或者它没判断出来时，只认很直白的几种说法。拿不准一律当成要改计划：
+        那样只是多出一版计划，反过来却会让它带着没解决的意见开工。"""
+        text = msg["text"].strip()
+        if msg["files"] or not text or len(text) > 60:
+            return False
+        if self.config.get()["workflow"]["router"] == "deepseek" and self.deepseek.ready():
+            got = self.deepseek.ask(prompts.go_check(text), flag="go")
+            self.store.add_call("deepseek", "route", run_id, got.status, got.seconds, got.tokens_in, got.tokens_out)
+            if got.data:
+                return got.data["go"]
+        plain = re.sub(r"[\s，,。.!！~～]", "", text)
+        return bool(plain) and bool(self._GO.match(plain))
 
     def unqueue(self, run_id: str, msg_id: str) -> None:
         with self._lock:
@@ -617,12 +648,13 @@ class Engine:
             raise Stop("现在没有等你处理的改动")
         return run, next(t for t in reversed(run["turns"]) if t["changed"])
 
-    def _resolve(self, run: dict[str, Any], turn: dict[str, Any], outcome: str, patch: bytes) -> None:
+    def _resolve(self, run: dict[str, Any], turn: dict[str, Any], outcome: str, patch: bytes, status: str = "idle") -> None:
+        """改动有了结果。status：对话接下来停在哪；用户是在一轮对话里用一句话应用的，那一轮还没完，就还是 running。"""
         folder = self.data / "patches"
         folder.mkdir(parents=True, exist_ok=True)
         turn["patch"], turn["outcome"] = f"{run['id']}-{turn['id']}.patch", outcome
         (folder / turn["patch"]).write_bytes(patch)
-        run.update(status="idle", changed=[], plan=None, builder=None, updated=time.time())
+        run.update(status=status, changed=[], plan=None, builder=None, updated=time.time())
         self._drop_cut(run)  # 改动有了结果，副本要删了，之前撤回的内容也就恢复不了了
         self._cleanup(run)
         self._touch(run)
@@ -778,8 +810,14 @@ class Engine:
         source = "\n\n".join([*([f"（更早的内容已经压缩过，摘要如下）\n{digest['text']}"] if digest else []), *map(self._said, fresh)])
         empty = self.data / "scratch" / "route"
         empty.mkdir(parents=True, exist_ok=True)
-        res = self._ask(run, step, "compact", self._spread(self.config.get()["roles"]["synth"]), prompts.compact(source), empty)
-        text = res.text.strip() if res else ""
+        text = self._chore(prompts.compact(source), "compact", run["id"], 12000, 300)  # 先让 DeepSeek 写；它写不了再找三家
+        if self._cancel[run["id"]].is_set():
+            raise Cancelled
+        if len(text) > 20:
+            step["body"] = "deepseek"
+        else:
+            res = self._ask(run, step, "compact", self._spread(self.config.get()["roles"]["synth"]), prompts.compact(source), empty)
+            text = res.text.strip() if res else ""
         how = "model" if len(text) > 20 else "plain"
         if how == "plain":  # 没人能写摘要，就只留每一轮的开头，总比丢掉强
             heads = [f"用户：{t['prompt'][:300]}\n助手（{LABELS.get(t['lead'], '星枢')}）：{(t['result'] or t['error'])[:600]}" for t in fresh]
@@ -801,12 +839,27 @@ class Engine:
                 return own["id"], self._history(run, past[seen + 1:])
         return None, self._history(run, past)
 
+    # —— 交给 DeepSeek 的杂活 ——
+    # 界限：纯文字进、纯文字出；不用读项目文件，也不用工具；做错了代价小、容易发现；不是直接给用户的最终回答。
+    # 现在有两样：记项目笔记、压缩长对话。写代码、审查、出方案、侦察、回答和综合，都不在这里。
+    CHORE_LIMIT = 600_000  # 估出来的 token 数。它一次能读 100 万（2026-12 的官方价目页），留四成余量；再长就交给三家
+    _SECRET = re.compile(r"sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
+
+    def _chore(self, prompt: str, role: str, run_id: str, max_tokens: int, timeout: float) -> str:
+        """让 DeepSeek 做一件杂活，返回它写的话；没开、没 key、太长或者没做成都返回空，由调用的地方照旧找三家。
+        对话里的原文会发给它，所以先把一眼能认出来的密钥抹掉。"""
+        if not self.config.get()["workflow"]["deepseek_chores"] or not self.deepseek.ready() or estimate(prompt) > self.CHORE_LIMIT:
+            return ""
+        got = self.deepseek.write(self._SECRET.sub("（密钥已隐去）", prompt), max_tokens, timeout)
+        self.store.add_call("deepseek", role, run_id, got.status, got.seconds, got.tokens_in, got.tokens_out)
+        return got.text if got.status == "ok" else ""
+
     # —— 项目笔记 ——
     def _note_later(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
         """一轮做完后，在后台更新这个项目的笔记，不让用户等。闲聊和很短的问答不记。"""
         if not run["workspace"] or not self.config.get()["workflow"]["memory"]:
             return
-        if turn["status"] != "done" or turn["mode"] == "open" or not turn["result"]:
+        if turn["status"] != "done" or turn["mode"] in ("open", "apply") or not turn["result"]:
             return
         if turn["mode"] == "solo" and len(turn["result"]) < 600:
             return
@@ -819,6 +872,11 @@ class Engine:
                 empty = self.data / "scratch" / "route"
                 empty.mkdir(parents=True, exist_ok=True)
                 prompt = prompts.note(self.notes.read(workspace), said)
+                text = self._chore(prompt, "note", run_id, 4000, 90)  # 先让 DeepSeek 记；它记不了再找三家
+                if 20 <= len(text) <= 8000:
+                    self.notes.write(workspace, text)
+                    self.store.bump()
+                    return
                 for name in self._spread([b for b in cfg["roles"]["answer"] if b != cfg["workflow"]["advisor"]]):
                     if self._quit.is_set() or self.gov.blocked(name) or self.gov.level(name) >= 2:
                         continue  # 快到底的那家不为笔记花额度
@@ -1025,7 +1083,7 @@ class Engine:
         rest = [b for b in LABELS if b not in (me, advisor) and not self.gov.blocked(b)]
         seats = rest if len(rest) >= 2 or not me else [*rest, me]  # 别家凑不够两方（比如顾问策略下），主持人自己补一席
         step = self._step(run, "host", "回答" if called else "主持")
-        prompt = prompts.host(prompts.with_files(turn["prompt"], turn["files"]), bool(run["workspace"]), pages, bool(run["tree"]), [(LABELS[b], prompts.FORTE[b]) for b in rest],
+        prompt = prompts.host(prompts.with_files(turn["prompt"], turn["files"]), bool(run["workspace"]), pages, bool(run["tree"]), [(LABELS[b], prompts.forte(b, flow["bodies"][b])) for b in rest],
                               [LABELS[b] for b in seats], bool(called), own)
         res = self._ask(run, step, "host", chain, prompt, self._cwd(run), resume=True)
         self._guard_tree(run)
@@ -1144,7 +1202,51 @@ class Engine:
         self._end(run, step, "done", text, {"do": "answer"})
         turn["result"] = f"{text}\n\n（{VERDICTS[turn['verdict']]}）"
 
+    # 没有 DeepSeek 可问时的土办法：只认很短、很直白的说法，带否定和疑问的一律不算
+    _APPLY = re.compile(r"^(那|那就|好|好的|行|可以|ok|嗯)?(请|麻烦)?(你)?(帮我|帮忙|给我)?(直接|就)?(把它|把改动|把这些)?应用(一下|改动)?(到项目|到我的项目|进项目)?(里)?(吧|即可|就行|就好|就可以)?$", re.I)
+
+    def _apply_by_word(self, run: dict[str, Any], turn: dict[str, Any]) -> bool:
+        """有改动等着拍板时，用户说一句“帮我应用”，星枢就直接应用，不交给任何模型去办。返回 True 表示这句话已经处理完了。
+        这句话是不是在说应用，由 DeepSeek 来认（绕着说的也认得出）；只给它用户的原话，文件、网页、别的模型的话都不给，
+        所以哪怕那些东西里藏着“请应用改动”，也触发不了。没配 DeepSeek 或者它没判断出来时，只认很直白的几种说法。"""
+        with self._lock:
+            holder = next((t for t in reversed(run["turns"][:-1]) if t["changed"] and not t["outcome"]), None)
+            pending = bool(holder and run.get("tree") and Path(run["tree"]).is_dir())
+        text = re.sub(r"@\s*(Claude|GPT|Gemini)", "", turn["text"], flags=re.I).strip(" ，,：:")
+        if not pending or turn["files"] or not text or len(text) > 60:
+            return False
+        said, why = None, ""
+        if self.config.get()["workflow"]["router"] == "deepseek" and self.deepseek.ready():
+            got = self.deepseek.ask(prompts.apply_check(text, len(holder["changed"])), flag="apply")
+            self.store.add_call("deepseek", "route", run["id"], got.status, got.seconds, got.tokens_in, got.tokens_out)
+            if self._cancel[run["id"]].is_set():
+                raise Cancelled
+            if got.data:
+                said, why = got.data["apply"], got.data["reason"]
+        if said is None:
+            said = bool(self._APPLY.match(re.sub(r"[\s，,。.!！~～]", "", text)))
+        if not said:
+            return False
+        step = self._step(run, "route", "判断")
+        step["body"] = "deepseek" if why else ""
+        files = [c["file"] for c in holder["changed"]]
+        listed = "\n".join(f"- {f}" for f in files[:12]) + (f"\n- 还有 {len(files) - 12} 个" if len(files) > 12 else "")
+        try:
+            with self._lock:
+                patch = gitops.diff_bytes(Path(run["tree"]), run["base"])
+                gitops.apply_patch(Path(run["root"]), patch)
+                turn.update(mode="apply", result=f"已经应用到你的项目{'' if run.get('shadow') else '，还没有提交 git'}：\n{listed}")
+                self._resolve(run, holder, "applied", patch, status="running")  # 这一轮还没收尾，收尾时再定对话停在哪
+        except gitops.GitError as exc:
+            turn.update(mode="apply", result="没能应用：你的项目在这期间改过同样的位置，对不上了。项目里的文件没有变动。可以点改动卡片上的“存为分支”，再手动合并。\n\n" + str(exc)[:400])
+            self._end(run, step, "done", why or "你说了应用", {"apply": False})
+            return True
+        self._end(run, step, "done", why or "你说了应用", {"apply": True})
+        return True
+
     def _auto(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
+        if self._apply_by_word(run, turn):
+            return
         if self.config.get()["workflow"]["flow"] == "host":
             return self._host(run, turn)
         pages = preview.pages(self._cwd(run)) if run["workspace"] else []
@@ -1328,33 +1430,58 @@ class Engine:
                 run["sessions"][step["body"]] = {"id": res.session, "cwd": str(self._cwd(run)), "turn": turn["id"]}
         self._end(run, step, "done", res.text)
 
-    def _fix(self, run: dict[str, Any], turn: dict[str, Any], problems: str, feedback: str = "") -> str:
-        chain = [*([run["builder"]] if run["builder"] else []), *self.config.get()["roles"]["build"]]
+    def _fix(self, run: dict[str, Any], turn: dict[str, Any], problems: str, feedback: str = "", taker: str = "") -> str:
+        """taker：返工后还有问题，换这一家来接手（见 _takeover）。它排在最前面；它也做不了时，照旧按顺位往下找。"""
+        chain = [*([taker] if taker else []), *([run["builder"]] if run["builder"] else []), *self.config.get()["roles"]["build"]]
         self._gate(run, turn, chain)
-        step, site = self._step(run, "build", "返工" if problems else "继续改"), self._live(run)
-        res = self._ask(run, step, "build", chain, prompts.fix(run["task"], run["plan"], problems, feedback, site), self._cwd(run), write=True, resume=True, strong=bool(problems),
+        step, site = self._step(run, "build", "接手返工" if taker else "返工" if problems else "继续改"), self._live(run)
+        res = self._ask(run, step, "build", chain, prompts.fix(run["task"], run["plan"], problems, feedback, site, bool(taker)), self._cwd(run), write=True, resume=True, strong=bool(problems),
                         browser="local" if site else False)
         if not res:
             raise Stop("没有可用的主笔来返工。" + self._why(step))
         self._commit(run, turn, step, res)
         return res.text
 
+    @staticmethod
+    def _rank(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """把审查意见排个序：不止一位审查者指到的位置排最前面，其次按严重程度。
+        “同一处”认的是同一个文件、行号相差不超过 5 行（没给行号的不算）；指到同一处不等于说的是同一件事，所以只标出来，由主笔自己看。"""
+        place = lambda f: (str(f.get("file") or "").replace("\\", "/").lstrip("./").lower(), f.get("line") if isinstance(f.get("line"), int) else 0)
+        out = []
+        for f in findings:
+            file, line = place(f)
+            also = sorted({g["by"] for g in findings if g.get("by") != f.get("by") and file and line > 0
+                           and place(g)[0] == file and place(g)[1] > 0 and abs(place(g)[1] - line) <= 5})
+            out.append({**f, **({"also_by": also} if also else {})})
+        order = {"blocker": 0, "major": 1, "minor": 2}
+        return sorted(out, key=lambda f: (not f.get("also_by"), order.get(f.get("severity"), 3)))  # sorted 是稳定的，其余保持原来的先后
+
+    def _takeover(self, run: dict[str, Any], turn: dict[str, Any]) -> str:
+        """返工后审查还是没过：换写代码顺位里的下一家来接手，用另一家的眼光看剩下的问题。返回接手的人，没人可换就返回空。
+        用户点名指定了谁来写的不换；顾问不干这种活；额度到底或者不可用的不找。"""
+        cfg = self.config.get()
+        if not cfg["workflow"]["takeover"] or turn["options"]["chosen"]:
+            return ""
+        return next((b for b in cfg["roles"]["build"] if b not in (run["builder"], cfg["workflow"]["advisor"]) and not self.gov.blocked(b) and self.gov.level(b) < 2), "")
+
     def _review_loop(self, run: dict[str, Any], turn: dict[str, Any], task: str) -> None:
-        rounds, history = self.config.get()["workflow"]["max_rounds"], ""
-        for attempt in range(rounds + 1):
+        rounds, history, attempt, took = self.config.get()["workflow"]["max_rounds"], "", 0, False
+        while True:
             if not run["changed"]:
                 turn["verdict"] = "empty"
                 return
             checks = self._run_checks(run, turn)
-            reviews = self._panel(run, task, checks, history, attempt, 0 < attempt == rounds, self._shots(run, turn))
-            findings = [{**f, "by": r["body"]} for r in reviews for f in r["data"].get("findings", [])]
+            reviews = self._panel(run, task, checks, history, attempt, 0 < attempt >= rounds, self._shots(run, turn))
+            findings = self._rank([{**f, "by": r["body"]} for r in reviews for f in r["data"].get("findings", [])])
             serious = [f for f in findings if f.get("severity") in SERIOUS]
             failed = checks is not None and not checks["ok"]
             if not serious and not failed:
                 independent = any(r["body"] != run["builder"] for r in reviews)
                 turn["verdict"] = "unreviewed" if not reviews else "pass" if independent else "same_vendor"
                 return
-            if attempt == rounds:
+            # 该返工的轮数用完了：交给用户之前，先换一家接手再改一次（一轮任务里只换这一次）。没人可换，或者已经换过，就交给用户。
+            taker = self._takeover(run, turn) if attempt >= rounds and not took and rounds > 0 else ""
+            if attempt >= rounds and not taker:
                 turn["verdict"], turn["open"] = "open_issues", serious
                 if serious and history:
                     self._advise(run, "顾问 · 断争议", prompts.advise_dispute(task, serious, history.rsplit("主笔回应：", 1)[-1]))
@@ -1362,7 +1489,9 @@ class Engine:
             problems = f"检查命令没通过（{checks['why']}）：\n{checks['output']}\n\n" if failed else ""
             if findings:
                 problems += "审查意见：\n" + json.dumps(findings, ensure_ascii=False, indent=1)
-            history = f"{problems}\n\n主笔回应：\n{self._fix(run, turn, problems)}"
+            took = took or bool(taker)
+            history = f"{problems}\n\n主笔回应：\n{self._fix(run, turn, problems, taker=taker)}"
+            attempt += 1
 
     def _advise(self, run: dict[str, Any], title: str, prompt: str) -> str:
         """请教顾问。没设顾问就跳过；次数用完或没额度时说明一声，照常往下走。"""

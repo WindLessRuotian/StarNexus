@@ -567,6 +567,7 @@ function turnView(t, last, old) {
   const kind = t.direct ? (t.mode === "build" ? "点名直接做" : "") : t.mode === "council" ? (t.each ? "点名，各自回答" : S.config.workflow.flow === "host" ? "会审" : MODES.council) : MODES[t.mode];
   const steps = t.steps.filter((s) => !["user", "route"].includes(s.role)), out = [h("div", { className: "user", id: "t-" + t.id },
     t.files.length > 0 && h("span", { className: "files" }, t.files.map((f) => f.image ? thumb(f.path, f.name) : h("button", { className: "chip", title: "在右侧查看", onclick: () => viewFile("file", f.path) }, icon("file", 14), h("span", {}, f.name)))), h("div", {}, t.text), h("span", { className: "under" }, h("button", { className: "undo", title: "把这条消息和它后面的内容从对话里移走，原话回到输入框", onclick: () => retract(t) }, "撤回"), kind && h("small", {}, kind)))];
+  if (t.mode === "apply") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 你说了一句“应用”，星枢自己办的，没有经过哪个模型
   if (t.mode === "open") { for (const s of t.steps) if (s.role === "host") out.push(msg(s, false)); // 是主持人决定打开的话，它的理由也摆出来
     out.push(h("p", {}, t.result, "　", h("button", { onclick: () => showPage(t.open) }, "再打开一次"))); return out; }
   // 最后交给你的那句话：直答是那一个回答，会审是综合，协作开发和操作浏览器是最后一次动手的回复。
@@ -582,7 +583,7 @@ function turnView(t, last, old) {
   if (t.verdict === "empty") out.push(h("p", { className: "warn small" }, "主笔没有改动任何文件。"));
   if (t.ended && group && t.steps.length > 2) out.push(h("p", { className: "small soft", style: "margin:4px 0 0 45px" }, `这一轮一共用了 ${span(t.ended - t.at)}。`));
   if (t.changed.length && t.status !== "running") out.push(changeCard(t));
-  if (t.status === "waiting_plan") out.push(h("div", { className: "card" }, h("p", {}, "计划可以吗？想改就直接在下面回复。"), h("div", { className: "row" }, h("button", { className: "primary", onclick: act(() => api(`runs/${run.id}/plan`, { approve: true })) }, "按计划开工"))));
+  if (t.status === "waiting_plan") out.push(h("div", { className: "card" }, h("p", {}, "计划可以吗？可以就点“按计划开工”，或者直接回一句“可以”；想改就在下面写怎么改。"), h("div", { className: "row" }, h("button", { className: "primary", onclick: act(() => api(`runs/${run.id}/plan`, { approve: true })) }, "按计划开工"))));
   if (t.status === "waiting_site") { const pick = (choice) => act(() => api(`runs/${run.id}/site`, { choice })); out.push(t.ask_do
     ? h("div", { className: "card" }, h("p", { className: "warn" }, t.ask_always ? "它想用一个插件里的工具，同意吗？" : t.ask_do.startsWith("下载文件") ? "它想下载一个文件，同意吗？" : "它准备做一件可能收不回来的事，同意吗？"), h("p", { style: "margin-top:8px; white-space:pre-wrap; overflow-wrap:anywhere" }, t.ask_do),
       h("p", { className: "small soft", style: "margin-top:8px" }, t.ask_always ? "同意后，这个对话里它再用这个工具就不问了。两分钟不选就当不同意。" : t.ask_do.startsWith("下载文件") ? "文件先存在这一轮的改动里，你点“应用”才进你的项目。星枢只保存，不运行。同意只管这一个文件；两分钟不选就当不同意。" : "可以先在右侧的浏览器里看一眼它填的内容。同意只管这一下；两分钟不选就当不同意。"),
@@ -652,7 +653,12 @@ const restore = act(async () => {
 });
 function drawLines() {
   const others = S.runs.filter((r) => r.status === "running" && r.id !== run?.id), q = run?.queue || [], cut = run?.cut;
-  $("lines").replaceChildren(...[cut && h("div", { className: "line" }, h("span", { className: "grow", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, `已撤回 ${cut.count} 轮：${cut.text}`), h("small", {}, "发下一条消息后就不能恢复了"), h("button", { onclick: restore }, "恢复")),
+  // 改动的卡片跟着做出改动的那一轮，后面又聊了几轮它就被顶到上面去了：这时在输入框上方再放一行，不用往回翻。
+  const held = run?.status === "ready" ? run.turns.findLast((t) => t.changed?.length && !t.outcome) : null, far = held && run.turns.at(-1).id !== held.id;
+  $("lines").replaceChildren(...[far && h("div", { className: "line" }, h("span", { className: "grow" }, `还有 ${held.changed.length} 个文件的改动在隔离副本里，没有应用到项目`),
+      h("button", { onclick: () => { diffTurn = held.id; diffKey = ""; setPanel("diff"); } }, "查看改动"),
+      h("button", { className: "primary", onclick: act(async () => { await api(`runs/${run.id}/apply`, {}); toast(run.shadow ? "已写入你的项目。" : "已写入你的项目，还没有提交 git。"); }) }, "应用到项目")),
+    cut &&h("div", { className: "line" }, h("span", { className: "grow", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, `已撤回 ${cut.count} 轮：${cut.text}`), h("small", {}, "发下一条消息后就不能恢复了"), h("button", { onclick: restore }, "恢复")),
     others.length > 0 && h("div", { className: "line" }, h("i", { className: "mark busy" }), h("span", { className: "grow" }, `另有 ${others.length} 个对话正在进行`), h("button", { onclick: () => open(others[0].id) }, "去看看")),
     ...q.map((m) => h("div", { className: "line" }, h("span", { className: "grow", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, `${live(run) ? "排队中" : "没有发送"}：${m.text}`), h("button", { onclick: act(() => api(`runs/${run.id}/unqueue`, { message: m.id })) }, "移除"))),
     q.length > 0 && !live(run) && h("div", { className: "line" }, h("button", { onclick: act(() => api(`runs/${run.id}/flush`, {})) }, "继续发送"))].filter(Boolean));
@@ -958,6 +964,8 @@ function routerCard() {
       d.key && h("button", { onclick: use(on ? "claude" : "deepseek") }, on ? "停用" : "直接启用")),
     h("p", { className: "small soft" }, hosted ? "现在是主持人方式：DeepSeek 只做预检。你没写 @ 时，它先看一眼这句话是不是接着对上一轮回答的那一家（或那几家）说的，是就替你补上 @；再看这句话简单还是复杂，简单的话主持人用轻量型号。判错了对话里看得到，加上 @ 再说一遍就行。它不写代码也不参加会审，出错或余额用完时就不预检。会发给它：你这句话、附件的文件名；上一轮是点名回答的时候，再加上那一轮你的话和回答的开头（去掉代码和本机路径）。不发文件内容。"
       : "只用来判断你想做什么、该由谁来做，不写代码也不参加会审。出错或余额用完时自动换回 Claude。会发给它：你这句话、最近两轮对话的开头、附件和项目里网页的文件名；不发文件内容、代码和本机路径。"),
+    d.key && h("label", { className: "sw", title: "记项目笔记、压缩长对话这两样纯文字的活交给它做，省下 Claude、GPT、Gemini 的额度；它做不了时照旧由三家来。开着的话，对话的原文会发给 DeepSeek（一眼能认出的密钥会先抹掉），按量从你的余额里扣。写代码、审查、出方案、回答你的问题不会交给它。" },
+      h("input", { type: "checkbox", checked: S.config.workflow.deepseek_chores, onchange: act(async (e) => { S = await api("config", { workflow: { deepseek_chores: e.target.checked } }); pluginsPage(); toast(e.target.checked ? "记笔记和压缩对话交给 DeepSeek 了" : "记笔记和压缩对话换回三家来做"); }) }), h("i"), h("span", {}, "记笔记、压缩对话也交给它")),
     !d.key && h("p", { className: "setup small" }, "先在 DeepSeek 网站注册、充值，新建一个 key，再回来填写。 ", h("button", { onclick: act(() => api("open-url", { url: KEY_PAGE })) }, "打开网站")),
     exam && h("div", { className: "small" }, h("p", { className: exam.enabled ? "good" : "warn" }, exam.error ? `没考成：${exam.error}。继续由 Claude 判断。` : `对了 ${exam.right}/${exam.total}，平均 ${exam.seconds} 秒（Claude 平均要 2 秒多）。${exam.enabled ? "已启用。" : "没有全对，先不启用。"}`),
       exam.rows.filter((r) => !r.ok && !exam.error).map((r) => h("p", { className: "soft" }, `“${r.text}” 判断成了 ${r.got || r.error}`))),
@@ -1265,6 +1273,9 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
       h("div", { className: "cf-row" }, num(c, "cap_5h", "5 小时最多调用", "5 小时内最多让它干几次活，到了就换别家。0 是不限。", "次"), num(c, "reserve_pct", "额度低于", "剩余额度低于这个百分比就不再给它派活，留一点给你自己在别处用。", "% 不派活")),
       h("div", { className: "cf-row" }, num(c, "idle_timeout_s", "没动静就换人", "它这么多秒一个字都不出，就当卡住了，终止并换下一家。", "秒"), num(c, "context_tokens", "一次能装", "它一次最多能读多少 token。星枢据此决定对话多长时压缩。0 是不知道。", "token")),
       tip(h("label", { className: "cft wide" }, h("span", {}, "程序路径"), h("input", { type: "text", value: c.bin, placeholder: "留空自动查找", oninput: (e) => { c.bin = e.target.value.trim(); touched(); } })), "它的命令行程序在哪。一般不用填，星枢会自己找；找不到时才指给它。"),
+      h("div", { className: "cf-row" },
+        tip(h("label", { className: "cft" }, h("span", {}, "擅长"), h("input", { type: "text", value: c.good || "", maxLength: 120, placeholder: "它做什么最拿手", oninput: (e) => { c.good = e.target.value; touched(); } })), "按你自己的体验写。主持人决定把事情交给谁时，看的就是这一句。两格都留空就用星枢自带的说法。"),
+        tip(h("label", { className: "cft" }, h("span", {}, "不适合"), h("input", { type: "text", value: c.bad || "", maxLength: 120, placeholder: "什么活别交给它", oninput: (e) => { c.bad = e.target.value; touched(); } })), "按你自己的体验写。写在这里的事，主持人会尽量不交给它。")),
       id === "claude" && sw(c, "allow_commands", "允许它自己运行命令", "Claude Code 的 auto 模式：写代码时可以自己跑命令（比如装依赖、跑测试）。关着更稳妥。"),
       id === "gemini" && sw(c, "allow_commands", "允许它自己运行命令", "写代码时可以自己跑命令（比如装依赖、跑测试、用 curl 下载）。关着时命令一律不放行，它只能读写文件。关着更稳妥。"),
       id === "gpt" && sw(c, "allow_commands", "允许它的命令直接联网", "它写代码时本来就在沙箱里跑命令。关着时，要联网的命令先被沙箱拦下，再由 Codex 自己的审核决定放不放；开了就直接放行，装依赖更顺。关着更稳妥。"),

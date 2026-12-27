@@ -26,6 +26,7 @@ LABELS = {"claude": "Claude", "gpt": "GPT", "gemini": "Gemini"}
 API_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
             "GEMINI_API_KEY", "GOOGLE_API_KEY")
 READ_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
+WEB_TOOLS = "WebSearch,WebFetch"  # Claude 自带的上网工具。可写的步骤里也要明说放行，不然没人点头就一律被拒
 # agy 没有“只读”开关，而且会默默忽略不认识的 --mode，落到自动放行编辑的 auto。
 # 2026-12-26 实测：只有显式的拒绝规则能真正挡住写文件和跑命令。
 AGY_READ_ONLY = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
@@ -326,6 +327,10 @@ class Body:
 class Claude(Body):
     name, exe = "claude", "claude"
 
+    @property
+    def hint(self) -> str:
+        """没开“允许它自己运行命令”时，它上网总爱先试 curl，被拒了才换自带的工具，白花几秒。"""
+        return "" if self.cfg.get("allow_commands") else "\n\n（要上网查东西：用 WebSearch 搜索、用 WebFetch 读网页。不要用 curl 之类的命令去联网，那样会被拒。）"
     def known_paths(self) -> list[Path]:
         return [Path.home() / ".local/bin/claude.exe", Path.home() / ".local/bin/claude"]
 
@@ -353,9 +358,8 @@ class Claude(Body):
             args += ["--add-dir", str(folder)]
         args += ["--permission-prompts", "none"]
         if write:
-            args += ["--permission-mode", "auto" if self.cfg.get("allow_commands") else "acceptEdits"]
-            if ours:
-                args += ["--allowedTools", ",".join(ours)]
+            # 搜索和读网页在可写的步骤里也放行：用户单独 @ 它时走的就是这一步（2026-12-27 实测：不放行的话它联网全被拒）。
+            args += ["--permission-mode", "auto" if self.cfg.get("allow_commands") else "acceptEdits", "--allowedTools", ",".join([WEB_TOOLS, *ours])]
         else:
             args += ["--tools", READ_TOOLS, "--allowedTools", ",".join([READ_TOOLS, *ours])]
         if model:

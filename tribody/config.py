@@ -51,18 +51,25 @@ DEFAULTS: dict[str, Any] = {
             "context_tokens": 1_000_000,
             # 关：主笔只能读写文件，命令由星枢代跑。开：用 Claude Code 的 auto 权限模式。
             "allow_commands": False,
+            # 这一家擅长什么、不适合什么。主持人决定把事情交给谁时看的就是这两句；用户可以按自己的体验改。
+            "good": "写代码和长篇写作",
+            "bad": "日常的问答和杂事。它的额度要留给协作开发，除非用户点了它的名，否则不要交给它",
         },
         "gpt": {
             "enabled": True, "bin": "", "model": "gpt-6.3-astra", "light_model": "", "saver_model": "gpt-6-luna",
             "effort": "medium", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 900, "context_tokens": 0,
             # 它写代码时本来就在沙箱里跑命令。关：要联网的命令先被沙箱拦下，再由 Codex 自己的审核决定放不放。开：沙箱直接放开联网。
             "allow_commands": False,
+            "good": "数学、逻辑推理、查漏洞、挑错",
+            "bad": "",
         },
         "gemini": {
             "enabled": True, "bin": "", "model": "gemini-4-neon-medium", "light_model": "", "saver_model": "",
             "effort": "", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 240, "context_tokens": 0,
             # 关：命令一律不放行，只能读写文件。开：写代码的那一步可以自己跑命令。
             "allow_commands": False,
+            "good": "看图片，通读长文档、多份文件或整个项目",
+            "bad": "",
         },
     },
     # 每个角色按顺序找人，前一个不可用就换下一个。
@@ -87,6 +94,11 @@ DEFAULTS: dict[str, Any] = {
         "dual_plan": True,
         # 审查不过时返工几次；最后一次返工之后做最后审查，仍有意见就交给用户定。
         "max_rounds": 1,
+        # 记项目笔记、压缩长对话这类纯文字的杂活，有 DeepSeek 的 key 时交给它做，省下三家的额度；它做不了时照旧由三家来。
+        # 开着的话，对话的原文会发给 DeepSeek（一眼能认出的密钥会先抹掉）。
+        "deepseek_chores": True,
+        # 返工的轮数用完、审查还是没过时：交给用户之前，先换写代码顺位里的下一家接手再改一次。一轮任务里只换这一次。
+        "takeover": True,
         "approve_plan": True,
         "use_scout": True,
         # 改动涉及网页时，自动截图给审查者看。
@@ -217,6 +229,12 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
         for key in ("bin", "model", "light_model", "saver_model", "effort"):
             if not isinstance(body[key], str):
                 raise ValueError(f"{name}.{key} 必须是文字")
+        for key, what in (("good", "擅长"), ("bad", "不适合")):  # 这两句会原样写给主持人看，所以只收一行、不太长的文字
+            if not isinstance(body[key], str):
+                raise ValueError(f"{name} 的“{what}”必须是文字")
+            body[key] = " ".join(body[key].split())
+            if len(body[key]) > 120:
+                raise ValueError(f"{name} 的“{what}”太长了，最多 120 个字")
         for key in ("model", "light_model", "saver_model", "effort"):
             # 这些值会成为命令行参数，不允许伪装成开关或夹带特殊字符。
             if body[key] and not all(c.isalnum() or c in "-._[]:/" for c in body[key]):
@@ -270,6 +288,10 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("项目笔记必须是开或关")
     flow["compact_tokens"] = _int(flow["compact_tokens"], 1000, 50_000_000, "自动压缩的阈值")
     flow["max_rounds"] = _int(flow["max_rounds"], 0, 5, "返工轮数")
+    if not isinstance(flow["takeover"], bool):
+        raise ValueError("返工后换一家接手必须是开或关")
+    if not isinstance(flow["deepseek_chores"], bool):
+        raise ValueError("把杂活交给 DeepSeek 必须是开或关")
     flow["step_timeout_s"] = _int(flow["step_timeout_s"], 10, 86400, "单步超时")
     flow["check_timeout_s"] = _int(flow["check_timeout_s"], 5, 86400, "检查超时")
     return cfg

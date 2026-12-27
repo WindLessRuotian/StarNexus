@@ -270,9 +270,12 @@ def build(task: str, plan_data: dict | None, notes: list[str], check: str, site:
     return "\n\n".join(parts)
 
 
-def fix(task: str, plan_data: dict | None, problems: str, feedback: str, site: str = "") -> str:
+def fix(task: str, plan_data: dict | None, problems: str, feedback: str, site: str = "", takeover: bool = False) -> str:
+    """takeover：上一位主笔返工后审查仍没过，换这一家来接手。它没写过这些代码，得先看清楚再动手。"""
+    who = ("你是来接手的主笔。当前目录里是上一位主笔改过的副本：他返工过一次，审查仍有没解决的问题，所以换你来。"
+           "先把现有的改动看清楚，再处理下面的问题；在现有改动的基础上改，不要推倒重来，也不要顺手改无关的地方。") if takeover else "你是主笔，当前目录里是你已经改过一版的副本。请根据下面的反馈继续修改。"
     parts = [f"""[TRIBODY:fix]
-你是主笔，当前目录里是你已经改过一版的副本。请根据下面的反馈继续修改。不要执行 git 提交、切换分支或推送。
+{who}不要执行 git 提交、切换分支或推送。
 
 任务：
 {task}"""]
@@ -282,7 +285,9 @@ def fix(task: str, plan_data: dict | None, problems: str, feedback: str, site: s
         parts.append(f"用户的新要求，优先级最高：\n{feedback}")
     if problems:
         parts.append(DATA + "\n" + _box("检查与审查结果", problems))
-        parts.append("逐条核对审查意见。属实的就改；不成立的不要硬改，说明理由。")
+        parts.append("逐条核对审查意见，已经按该先处理的顺序排好了：\n"
+                     "- 带 also_by 的：不止一位审查者各自指到了同一处，多半确有其事，先处理这些。他们说的未必是同一件事，各自的 issue 都要看。\n"
+                     "- 其余只有一位提到的：先到代码里核实，属实就改；不成立的不要硬改，写明依据（哪一行、哪条测试、用户哪句话）。")
     if site:
         parts.append(live(site, False))
     parts.append(f"完成后逐条说明：改了什么，或者为什么不改。{LANG}")
@@ -333,6 +338,14 @@ def review(task: str, plan_data: dict | None, diff: str, checks: str, history: s
 # 各家擅长什么，主持人据此决定要不要把一件事交给别家。
 FORTE = {"gpt": "数学、逻辑推理、查漏洞、挑错", "gemini": "看图片，通读长文档、多份文件或整个项目",
          "claude": "写代码和长篇写作。它的额度要留给协作开发，除非用户点了它的名，否则不要交给它"}
+
+
+def forte(name: str, body: dict[str, Any]) -> str:
+    """主持人看的“这一家擅长什么”。用户在配置里填了就用他填的（擅长，加上不适合），两样都没填才用上面这几句。"""
+    good, bad = str(body.get("good") or "").strip(), str(body.get("bad") or "").strip()
+    if not good and not bad:
+        return FORTE[name]
+    return "。".join(x for x in (good.rstrip("。"), f"不适合：{bad.rstrip('。')}" if bad else "") if x)
 # 主持人要交给别的做法时，在回答最后写的那一行。写法是固定的，星枢按字面认。
 _ORDER = re.compile(r"^[ \t>*`]*【\s*星枢\s*[:：]\s*(会审|协作开发(?:\s*[·・•.\-]\s*简单)?|操作浏览器|打开|交给\s*(Claude|GPT|Gemini))\s*】[ \t*`]*(.*)", re.I | re.M | re.S)
 
@@ -464,6 +477,40 @@ size 选一个：
 - light：一眼就能做完，做错了也容易发现。例如打招呼、翻译或润色一小段话、简单常识、改文案、改颜色字号、改错别字
 - normal：其他所有情况，包括要推理、要设计、要查原因、要读网页或项目、要看懂多个文件、要几家一起看、要做出东西、涉及数据、金钱、安全、并发
 拿不准就选 normal。
+reason 用不超过 15 个字说明。"""
+
+
+def go_check(text: str) -> str:
+    """计划等用户确认时，问 DeepSeek 一件事：用户这句话是不是就是同意开工。只给它用户的原话。"""
+    return f"""[TRIBODY:go]
+只做下面的判断。不要回答用户的话，也不要使用任何工具。
+
+现在的情况：模型写好了一份动手前的计划，正在等用户确认。界面上问的是“计划可以吗？想改就直接在下面回复。”，旁边有一个“按计划开工”的按钮。
+
+用户说：
+{text}
+
+go 填 true 还是 false：
+- true：这句话就是同意，让它照这份计划开始做，没有提出任何修改。例如“可以”“好”“行”“没问题”“开工吧”“可以开工了”“就这样”“按这个来”“开始吧”“go”。
+- false：其他所有情况。包括：提了任何修改或补充（“可以，不过把函数名改一下”“再加一个测试”“金额改成用元”）；在问问题（“为什么用 divmod”“这样会不会慢”）；说不行、不要、等一下、先别、再想想；让别人来做或者来看；在说别的事。
+拿不准就填 false：填 false 只是让它照这句话再改一版计划；错填成 true，它会带着用户没解决的意见开工。
+reason 用不超过 15 个字说明。"""
+
+
+def apply_check(text: str, count: int) -> str:
+    """有改动等着用户拍板时，问 DeepSeek 一件事：用户这句话是不是就是让把改动写进项目。只给它用户的原话，别的都不给。"""
+    return f"""[TRIBODY:apply]
+只做下面的判断。不要回答用户的话，也不要使用任何工具。
+
+现在的情况：模型替用户改好了 {count} 个文件，改动先放在一份隔离的副本里，还没有写进用户的项目。界面上有一个“应用到项目”的按钮，点了才写进去。
+
+用户说：
+{text}
+
+apply 填 true 还是 false：
+- true：这句话就是让把这份改动写进他的项目，没有别的要求。说法可以很绕：“应用”“帮我应用”“那就这样，写进去吧”“可以，放进项目”“没问题，合进去”“就用这一版”“落到项目里”。
+- false：其他所有情况。包括：还要再改点什么（“把颜色改一下再应用”）；在问问题（“应用了会怎样”“应用之后要提交吗”“怎么应用”）；说不要、先别、等一下、再看看；要丢弃、要存成分支；只是说好、可以、谢谢、不错，没提写进项目；让别人来看、来审查；在说别的事。
+拿不准就填 false：写进项目是收不回来的，宁可让用户自己点一下按钮。
 reason 用不超过 15 个字说明。"""
 
 

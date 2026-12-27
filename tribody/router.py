@@ -1,4 +1,5 @@
-"""用 DeepSeek 判断用户想干什么。只做这一件事，不写代码，也不参加会审。
+"""DeepSeek：判断类的小事（ask），和纯文字的杂活（write：记项目笔记、压缩长对话）。不写代码，不审查，也不参加会审。
+界限见 engine.py 里 _chore 上面的说明。
 
 key 用 Windows 的 DPAPI 加密后存在本机，只有当前 Windows 用户能解开；界面和日志都拿不到原文。
 """
@@ -76,6 +77,7 @@ class Answer:
     tokens_in: int = 0
     tokens_out: int = 0
     status: str = field(default="ok")
+    text: str = ""  # write() 写出来的那段话
 
 
 def clean(text: str) -> str:
@@ -135,10 +137,11 @@ class DeepSeek:
         with self._lock:
             self.note, self._rest_until = note, time.time() + seconds
 
-    def ask(self, prompt: str, sized: bool = False) -> Answer:
-        """出任何问题都返回带原因的 Answer，由调用方换回 Claude。sized：只问“简单还是复杂”，不问做什么。"""
+    def ask(self, prompt: str, sized: bool = False, flag: str = "") -> Answer:
+        """出任何问题都返回带原因的 Answer，由调用方换回 Claude。sized：只问“简单还是复杂”，不问做什么。
+        flag：只问一件是或不是的事，回答里用这个名字填 true 或 false。"""
         start = time.monotonic()
-        shape = '{"to": [], "size": "normal", "reason": "要推理"}' if sized else '{"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}'
+        shape = '{"%s": false, "reason": "只是在问"}' % flag if flag else '{"to": [], "size": "normal", "reason": "要推理"}' if sized else '{"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}'
         body = {"model": MODEL, "messages": [{"role": "user", "content": prompt + "\n\n只输出 JSON，例如：" + shape}],
                 # temperature 0：这是在做判断，不是在写东西，同一句话每次都该得到同一个结果
                 "response_format": {"type": "json_object"}, "thinking": {"type": "disabled"}, "max_tokens": 300, "temperature": 0}
@@ -150,9 +153,9 @@ class DeepSeek:
             usage = reply.get("usage") or {}
             out.tokens_in, out.tokens_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
             data = json.loads(reply["choices"][0]["message"]["content"])
-            if not isinstance(data, dict) or (data.get("size") not in ("light", "normal") if sized else data.get("action") not in ACTIONS):
+            if not isinstance(data, dict) or (not isinstance(data.get(flag), bool) if flag else data.get("size") not in ("light", "normal") if sized else data.get("action") not in ACTIONS):
                 raise ValueError("没有按格式回答")
-            out.data = {"size": data["size"], "reason": str(data.get("reason") or "")[:60],
+            out.data = {flag: data[flag], "reason": str(data.get("reason") or "")[:60]} if flag else {"size": data["size"], "reason": str(data.get("reason") or "")[:60],
                         "to": [x.strip().lower() for x in (data.get("to") if isinstance(data.get("to"), list) else []) if isinstance(x, str)]} if sized else {"action": data["action"], "target": str(data.get("target") or ""), "who": str(data.get("who") or "").lower(), "size": "light" if data.get("size") == "light" else "normal", "reason": str(data.get("reason") or "")[:60]}
             out.status, self.note = "ok", ""
         except urllib.error.HTTPError as exc:
@@ -163,6 +166,38 @@ class DeepSeek:
         except (OSError, TimeoutError) as exc:
             out.error, out.status = ("超时" if isinstance(exc, TimeoutError) or "timed out" in str(exc) else "连不上"), "timeout"
             self._rest(out.error, 120)
+        except (ValueError, KeyError, IndexError, TypeError):
+            out.error = out.error or "回答不能用"
+        out.seconds = time.monotonic() - start
+        return out
+
+    def write(self, prompt: str, max_tokens: int = 3000, timeout: float = 120) -> Answer:
+        """让它写一段话（记笔记、写摘要这类不用读文件、不用工具的活）。出任何问题都返回带原因的 Answer，由调用方换别家来做。
+        和 ask 不同：读得多、写得多，所以等得久；一次没写成不让它歇着，免得连带着把判断意图也停了。key 或余额的问题照旧歇。"""
+        start, out = time.monotonic(), Answer(status="error")
+        body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}], "thinking": {"type": "disabled"}, "max_tokens": max_tokens, "temperature": 0.2}
+        try:
+            req = urllib.request.Request(URL, json.dumps(body).encode(), {"Authorization": f"Bearer {self._key()}", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                reply = json.load(res)
+            usage = reply.get("usage") or {}
+            out.tokens_in, out.tokens_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+            choice = reply["choices"][0]
+            out.text = str(choice["message"]["content"] or "").strip()
+            if not out.text:
+                raise ValueError("什么都没写")
+            if choice.get("finish_reason") == "length":
+                out.error = "没写完就到字数上限了"  # 半截的摘要不能用
+            else:
+                out.status = "ok"
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            out.error = {401: "key 不对或已失效", 402: "余额用完了", 429: "请求太频繁", 400: "内容太长或格式不对"}.get(exc.code, f"服务出错（{exc.code}）")
+            out.status = {401: "auth", 402: "quota", 429: "quota"}.get(exc.code, "error")
+            if exc.code in (401, 402):
+                self._rest(out.error, {401: 86400, 402: 3600}[exc.code])
+        except (OSError, TimeoutError) as exc:
+            out.error, out.status = ("超时" if isinstance(exc, TimeoutError) or "timed out" in str(exc) else "连不上"), "timeout"
         except (ValueError, KeyError, IndexError, TypeError):
             out.error = out.error or "回答不能用"
         out.seconds = time.monotonic() - start
