@@ -322,12 +322,14 @@ function petPlace(size) {
 function petOpen() {
   petReady = false;
   const mine = (pet = new BrowserWindow({
-    ...petPlace(petSaid.size), title: `${title} · 桌宠`, show: false, transparent: true, frame: false, resizable: false, minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, hasShadow: false, alwaysOnTop: true,
+    // 桌宠不该在任务栏上占一格。光靠 skipTaskbar 不牢（2026-12-27 实测它还是冒出来了，而且因为没有自己的图标，显示成 Electron 的原子图标）：
+    // 所以做成工具窗口（type: "toolbar"，系统本来就不给这种窗口任务栏按钮），并且照样给它星枢的图标，万一哪里露出来也是对的。
+    ...petPlace(petSaid.size), title: `${title} · 桌宠`, icon: path.join(__dirname, "icon.png"), type: "toolbar", show: false, transparent: true, frame: false, resizable: false, minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, hasShadow: false, alwaysOnTop: true,
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: false, backgroundThrottling: false },
   }));
   mine.setAlwaysOnTop(true, "screen-saver");
   mine.setIgnoreMouseEvents(true, { forward: true });
-  mine.once("ready-to-show", () => mine.showInactive());
+  mine.once("ready-to-show", () => { mine.showInactive(); mine.setSkipTaskbar(true); });  // 显示以后再说一遍，免得显示的那一下又被加回任务栏
   mine.on("closed", () => { if (pet === mine) { pet = null; petReady = false; petGrab = null; } });
   mine.loadURL(new URL("pet/index.html", home).href);
 }

@@ -1370,6 +1370,33 @@ class SkillPacks(Base):
         self.assertEqual(self.eng._message("solo", "/grill 这个方案", "", None, None)["prompt"], "这是我自己写的追问\n\n这个方案", "同名时用自己写的")
         self.assertEqual(self.eng._message("solo", "/没有这个 你好", "", None, None)["skill"], "")
 
+    def test_a_script_skill_without_a_mention_goes_straight_to_someone_who_can_act(self):
+        """带脚本的技能，没写 @：不先过只能读的主持人，直接交给能动手的；条件不够时不叫模型，直接说差什么。"""
+        name = self.eng.packs.add(str(self.folder()))
+        self.eng.packs.pick(name, ["draw", "grill"])
+        home = str((self.eng.data / "packs" / name / "tools" / "draw").resolve())
+        self.assertEqual((self.eng.packs.scripts(home), self.eng.packs.scripts(str((self.eng.data / "packs" / name / "grill").resolve())), self.eng.packs.scripts(str(self.repo))), (True, False, False))
+        calls = lambda: sum(self.app.store.calls_since(b, 0) for b in BODIES)
+        rid = self.eng.create("auto", "/draw 画个登录流程", str(self.repo))["id"]
+        turn = self.wait(rid, "idle")["turns"][-1]
+        self.assertEqual((turn["mode"], calls(), turn["steps"]), ("notice", 0, []), "命令开关没开：一家都不叫")
+        self.assertIn("“命令”开关", turn["result"])
+        loose = self.wait(self.eng.create("auto", "/draw 画个登录流程")["id"], "idle")["turns"][-1]
+        self.assertEqual((loose["mode"], calls()), ("notice", 0))
+        self.assertIn("选一个项目文件夹", loose["result"])
+        self.app.config.update({"workflow": {"commands": True}})
+        self.eng.send(rid, "auto", "/draw 画个登录流程")
+        turn = self.wait(rid, "idle", "ready")["turns"][-1]
+        self.assertEqual([(s["role"], s["title"], s["data"]) for s in turn["steps"]][0], ("route", "判断", {"hands": "claude"}))
+        self.assertEqual((turn["direct"], turn["lead"], [s["body"] for s in turn["steps"] if s["body"]]), (True, "claude", ["claude"]), "只叫了动手的那一家，没有先过主持人")
+        self.eng.send(rid, "auto", "/draw 再画一张", {"body": "gpt"})  # 输入框旁边选了谁，就交给谁
+        turn = self.wait(rid, "idle", "ready")["turns"][-1]
+        self.assertEqual(turn["steps"][0]["data"], {"hands": "gpt"})
+        self.eng.send(rid, "auto", "/grill 这个方案行不行")  # 纯说明的技能不用动手：照常走
+        turn = self.wait(rid, "idle", "ready")["turns"][-1]
+        self.assertFalse(any((s.get("data") or {}).get("hands") for s in turn["steps"]))
+        self.assertIn("只留用户要的成品", self.eng.packs.expand("/draw x")[0], "叮嘱它做完把中间文件删掉")
+
     def test_the_overall_command_switch_opens_commands_for_all_three(self):
         cfg = self.app.config
         self.assertFalse(cfg.get()["workflow"]["commands"])

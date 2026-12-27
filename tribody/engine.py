@@ -864,7 +864,7 @@ class Engine:
         """一轮做完后，在后台更新这个项目的笔记，不让用户等。闲聊和很短的问答不记。"""
         if not run["workspace"] or not self.config.get()["workflow"]["memory"]:
             return
-        if turn["status"] != "done" or turn["mode"] in ("open", "apply") or not turn["result"]:
+        if turn["status"] != "done" or turn["mode"] in ("open", "apply", "notice") or not turn["result"]:
             return
         if turn["mode"] == "solo" and len(turn["result"]) < 600:
             return
@@ -1251,8 +1251,31 @@ class Engine:
         self._end(run, step, "done", why or "你说了应用", {"apply": True})
         return True
 
+    def _skill_hands(self, run: dict[str, Any], turn: dict[str, Any]) -> bool:
+        """用户用了一个带脚本的技能，又没点名谁来做：这种活只能读的主持人干不了，先让它转一道手只是白跑一轮。
+        所以直接交给“动手”顺位里第一个可用的（输入框旁选了谁就是谁），和用户自己写了 @ 一样。返回 True 表示这句话已经处理完了。
+        条件不够时不叫任何模型，直接告诉用户差什么：没选项目文件夹，或者命令开关没开。"""
+        home = turn.get("skill") or ""
+        if not home or prompts.mentions(turn["text"]) or not self.packs.scripts(home):
+            return False
+        cfg, name = self.config.get(), Path(home).name
+        if not run["workspace"]:
+            turn.update(mode="notice", result=f"/{name} 要运行它自带的脚本，产出的文件得有地方放。先在输入框里选一个项目文件夹，再发一次。")
+            return True
+        who = turn["options"]["body"] if turn["options"]["chosen"] else next((b for b in cfg["roles"]["build"] if b != cfg["workflow"]["advisor"] and not self.gov.blocked(b)), None)
+        if not who:
+            return False  # 没有人能动手：照常交给主持人，由它说明情况
+        if not (cfg["workflow"]["commands"] or cfg["bodies"][who].get("allow_commands")):
+            turn.update(mode="notice", result=f"/{name} 要运行它自带的脚本，而现在不允许模型运行命令。先打开输入框里文件夹右边的“命令”开关，再发一次。")
+            return True
+        self._end(run, self._step(run, "route", "判断"), "done", f"这个技能要运行脚本，直接交给 {LABELS[who]} 来做。", {"hands": who})
+        self._direct(run, turn, who)
+        return True
+
     def _auto(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
         if self._apply_by_word(run, turn):
+            return
+        if self._skill_hands(run, turn):
             return
         if self.config.get()["workflow"]["flow"] == "host":
             return self._host(run, turn)

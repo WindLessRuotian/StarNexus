@@ -581,6 +581,7 @@ function turnView(t, last, old) {
   const kind = t.direct ? (t.mode === "build" ? "点名直接做" : "") : t.mode === "council" ? (t.each ? "点名，各自回答" : S.config.workflow.flow === "host" ? "会审" : MODES.council) : MODES[t.mode];
   const steps = t.steps.filter((s) => !["user", "route"].includes(s.role)), out = [h("div", { className: "user", id: "t-" + t.id },
     t.files.length > 0 && h("span", { className: "files" }, t.files.map((f) => f.image ? thumb(f.path, f.name) : h("button", { className: "chip", title: "在右侧查看", onclick: () => viewFile("file", f.path) }, icon("file", 14), h("span", {}, f.name)))), h("div", {}, t.text), h("span", { className: "under" }, h("button", { className: "undo", title: "把这条消息和它后面的内容从对话里移走，原话回到输入框", onclick: () => retract(t) }, "撤回"), kind && h("small", {}, kind)))];
+  if (t.mode === "notice") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 星枢自己回的一句话：这件事现在做不了，差什么
   if (t.mode === "apply") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 你说了一句“应用”，星枢自己办的，没有经过哪个模型
   if (t.mode === "open") { for (const s of t.steps) if (s.role === "host") out.push(msg(s, false)); // 是主持人决定打开的话，它的理由也摆出来
     out.push(h("p", {}, t.result, "　", h("button", { onclick: () => showPage(t.open) }, "再打开一次"))); return out; }
