@@ -23,6 +23,7 @@ from .config import FROZEN, Config, data_dir, validate
 from .governor import Governor
 from .documents import Library, keep
 from .notes import Notes
+from .downloads import Downloads
 from .plugins import Plugins
 from .process import run_stream
 from .router import DeepSeek, clean
@@ -71,6 +72,7 @@ class Engine:
         self.notes = Notes(self.data / "memory")
         self.browser = Browser(store.bump, config)
         self.plugins = Plugins(config, self.data, store.bump)
+        self.downloads = Downloads()
         self._tools_out = False
         self._asking = threading.Lock()  # 一次只问用户一件事（会审时三家同时在跑）
         self._noting = threading.Lock()  # 笔记一次只让一个人写
@@ -892,6 +894,8 @@ class Engine:
             mine = self.plugins.wanted(role)
             if mine:  # 用户装的插件：每次调用都记进步骤里；会改东西的工具先问用户
                 body.plugins = self.plugins.open(mine, lambda line: progress("tool", line), lambda what: self._ask_site(run, turn, what=what, always=True), run.setdefault("tools_ok", []))
+            if write:  # 能改文件的步骤才能下载：每次都先问用户，文件落在这一步的目录里，跟着这一轮的改动走
+                body.web = self.downloads.open(cwd, lambda line: progress("tool", line), lambda what: self._ask_site(run, turn, what=what))
             self._tools_out = self._tools_out or bool(body.servers())
             self.gov.begin(name)
             res = Result(False, status="error", error="未完成")
@@ -901,6 +905,7 @@ class Engine:
             finally:
                 self.browser.close(body.browser)
                 self.plugins.close(body.plugins)
+                self.downloads.close(body.web)
                 self.gov.end(name, role, run["id"], res)
             if res.status == "cancelled":
                 raise Cancelled

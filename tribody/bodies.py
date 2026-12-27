@@ -35,6 +35,7 @@ IMAGES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 AGY_BROWSE = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)"], "allow": ["mcp(xs_browser/*)"]}})
 TOOLS = "xs_browser"    # 操作内置浏览器的工具服务，三家都叫这个名字
 PLUGINS = "xs_plugins"  # 转接用户装的插件的工具服务
+WEB = "xs_web"          # 读公开网页的工具服务，只给自己打不开指定网址的那一家（Gemini）
 
 
 def tool_server(kind: str = "browser-mcp") -> tuple[list[str], dict[str, str]]:
@@ -94,6 +95,10 @@ _VERBS = {"Read": "读", "view_file": "读", "read_file": "读", "Grep": "搜索
 
 def tool_line(name: str, params: dict[str, Any]) -> str:
     """把各家的工具调用写成人能看懂的一行，长路径只留最后两段。"""
+    if name == "call_mcp_tool" and params.get("ServerName") == WEB and isinstance(params.get("Arguments"), dict):  # Gemini 用星枢给的工具读网页
+        if params.get("ToolName") == "web_save":  # 下载成没成由星枢自己记一行，这里不重复
+            return ""
+        return f"读网页 {str(params['Arguments'].get('url') or '')[:120]}".strip()
     keys = {k.lower().replace("_", ""): v for k, v in params.items() if isinstance(v, str) and v.strip()}
     nums = {k.lower().replace("_", ""): v for k, v in params.items() if isinstance(v, int) and not isinstance(v, bool)}
     short = lambda p: "/".join(re.split(r"[\\/]+", p.rstrip("\\/"))[-2:]) if re.match(r"^([A-Za-z]:[\\/]|/)", p) else p
@@ -150,6 +155,9 @@ class Body:
     name = ""
     exe = ""
     read_hint = ""  # 只读时补充的说明
+    hint = ""       # 不管只读还是可写都补充的说明
+    # 这一步能下载时告诉它怎么下；不说的话它会先去试 curl，被拒了才回头。
+    save_hint = "\n\n（要把网上的文件下载下来：用 xs_web 的 web_save，给它网址就行。星枢会先问用户同不同意，文件存进当前目录的 downloads 文件夹，只保存不运行。不要用命令去下载。）"
 
     def __init__(self, cfg: dict[str, Any], pass_api_keys: bool = False):
         self.cfg = cfg
@@ -159,6 +167,7 @@ class Body:
         # 这一步允许操作内置浏览器时，这里是工具服务要的地址和口令（见 browser.py）。
         # 三家 2026-12-26 都实测过：后台模式下能调到工具，各自要的写法不一样，见各自的 args。
         self.browser: dict[str, str] | None = None
+        self.web: dict[str, str] | None = None  # 这一步能下载文件时：星枢的地址和这一步专用的口令
         # 这一步能用插件时，这里是转接服务要的地址和口令（见 plugins.py）。
         self.plugins: dict[str, str] | None = None
 
@@ -206,13 +215,14 @@ class Body:
                 env.pop(key, None)
         env["PYTHONUTF8"] = "1"
         env.update(self.browser or {})
+        env.update(self.web or {})
         env.update(self.plugins or {})
         return env
 
     def servers(self) -> list[tuple[str, list[str], dict[str, str], dict[str, str]]]:
         """这一步要挂的工具服务：(名字, 启动命令, 固定的环境变量, 这一步专用的地址和口令)。"""
         out = []
-        for name, kind, step in ((TOOLS, "browser-mcp", self.browser), (PLUGINS, "plugins-mcp", self.plugins)):
+        for name, kind, step in ((TOOLS, "browser-mcp", self.browser), (PLUGINS, "plugins-mcp", self.plugins), (WEB, "web-mcp", self.web)):
             if step:
                 out.append((name, *tool_server(kind), step))
         return out
@@ -282,7 +292,7 @@ class Body:
         try:
             if self.servers():
                 self.attach(scratch)
-            proc = run_stream([*cmd, *self.args(write, model, session, schema_file)], cwd, self.stdin(prompt if write else prompt + self.read_hint),
+            proc = run_stream([*cmd, *self.args(write, model, session, schema_file)], cwd, self.stdin(prompt + self.hint + (self.save_hint if self.web else "") + ("" if write else self.read_hint)),
                               on_line, self.env(), cancel, float(self.cfg["idle_timeout_s"]), total_timeout)
         except OSError as exc:
             return Result(False, status="error", error=f"启动失败：{exc}")
@@ -420,12 +430,15 @@ class Codex(Body):
         for name, cmd, extra, step in self.servers():
             env = ",".join(f"{k}={lit(v)}" for k, v in {**extra, **step}.items())
             for key, value in (("command", lit(cmd[0])), ("args", "[" + ",".join(map(lit, cmd[1:])) + "]"), ("env", "{" + env + "}"),
-                               ("default_tools_approval_mode", '"approve"'), ("tool_timeout_sec", "240")):
+                               ("default_tools_approval_mode", '"approve"'), ("tool_timeout_sec", "420")):  # 等用户点头最多两分钟，下载再加三分钟
                 tools += ["-c", f"mcp_servers.{name}.{key}={value}"]
-        args = ["exec", *tools, *images, "--json", "--skip-git-repo-check", "--sandbox", "workspace-write" if write else "read-only"]
+        # 联网搜索默认只查缓存，打不开指定的网页；live 才是实时的（2026-12-27 实测：不加时查不到刚发布的版本，加了能查到）。
+        args = ["exec", *tools, *images, "--json", "--skip-git-repo-check", "--web-search", "live", "--sandbox", "workspace-write" if write else "read-only"]
         if os.name == "nt":
             # 没选沙箱时，Codex 在 Windows 上会悄悄把可写降成只读，连读文件的命令也会被拒。
             args += ["-c", "features.prefer_mxc=true"]
+        if write and self.cfg.get("allow_commands") is True:  # 设置里打开了“允许它的命令直接联网”
+            args += ["-c", "sandbox_workspace_write.network_access=true"]
         if model:
             args += ["--model", model]
         if self.cfg.get("effort"):
@@ -497,17 +510,36 @@ class Gemini(Body):
     name, exe = "gemini", "agy"
     # 不说清楚的话，它会反复尝试用命令列目录，被拒后再派子任务，白花半分钟。
     read_hint = "\n\n（当前不能运行命令，也不要派子任务。看文件请直接用 list_dir、find_by_name、grep_search 和 view_file。）"
+    # 它自己只有搜索，打不开指定的网址；不说清楚的话会去试浏览器工具和 curl，被拒后空手而归。
+    web_hint = "\n\n（要上网查东西：search_web 用来搜索；要看某个网址上到底写了什么，用 xs_web 的 web_read 直接读那个网址。不要为了上网去运行命令。）"
+
+    @property
+    def hint(self) -> str:
+        return self.web_hint if self._web() else ""
 
     def known_paths(self) -> list[Path]:
         local = os.environ.get("LOCALAPPDATA")
         return ([Path(local) / "agy/bin/agy.exe"] if local else []) + [Path.home() / ".local/bin/agy"]
 
+    def _web(self) -> bool:
+        """给不给“读网页”这个工具：真的 agy 才给，演练用的替身不用。"""
+        return not self.cfg.get("command")
+
+    def servers(self):
+        out = super().servers()  # 这一步能下载时，上面已经带着口令挂过了，不重复
+        return out + ([(WEB, *tool_server("web-mcp"), {})] if self._web() and not self.web else [])
+
     def args(self, write, model, session, schema_file):
+        """agy 没人可问时，碰到一个需要用户点头的动作就直接结束、一个字都不输出（2026-12-27 实测）。
+        所以每样东西都要写明放行还是拒绝：明说拒绝的，它会收到一句“不行”然后换别的办法，不会整轮白跑。"""
         args, ours = ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox"], [f"mcp({name}/*)" for name, *_ in self.servers()]
-        if write:  # 写代码的那一步：照常放行编辑；装了能在这一步用的插件，就只多放行那一组工具
-            args += ["--mode", "accept-edits", *(["--settings", json.dumps({"permissions": {"allow": ours}})] if ours else [])]
+        # 工具服务登记在 agy 的全局设置里，这一步没挂的那几组它也看得见：明说不给。全都没挂时，连用户自己另装的也一并不给。
+        shut = [f"mcp({name}/*)" for name in (TOOLS, PLUGINS, WEB) if f"mcp({name}/*)" not in ours] if ours else ["mcp(*)"]
+        if write:  # 写代码的那一步：照常放行编辑；命令按设置来
+            run = self.cfg.get("allow_commands") is True
+            args += ["--mode", "accept-edits", "--settings", json.dumps({"permissions": {"deny": shut + ([] if run else ["command(*)"]), "allow": ours + (["command(*)"] if run else [])}})]
         else:
-            args += ["--settings", json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)"], "allow": ours}}) if ours else AGY_READ_ONLY]
+            args += ["--settings", json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)", *shut], "allow": ours}})]
         for folder in self.folders:
             args += ["--add-dir", str(folder)]
         if model:
@@ -534,7 +566,7 @@ class Gemini(Body):
 
     def forget_tools(self) -> None:
         """把登记的工具服务撤掉，免得用户自己用 agy 时看到一组用不了的工具。"""
-        for name in (TOOLS, PLUGINS):
+        for name in (TOOLS, PLUGINS, WEB):
             self._query("mcp", "remove", name)
 
     def stdin(self, prompt):
@@ -550,7 +582,9 @@ class Gemini(Body):
                     out.streamed += step["text_delta"]
                     progress("text", step["text_delta"])
             elif step.get("state") == "DONE" and step.get("tool_name"):
-                progress("tool", tool_line(str(step["tool_name"]), (step.get("tool_info") or {}).get("parameters") or {}))
+                line = tool_line(str(step["tool_name"]), (step.get("tool_info") or {}).get("parameters") or {})
+                if line:
+                    progress("tool", line)
         elif kind == "result":
             res = ev.get("result") or {}
             usage = res.get("usage") or {}
@@ -562,6 +596,23 @@ class Gemini(Body):
             out.ok = res.get("status") == "SUCCESS" and bool(out.text.strip() or out.data)
             if not out.ok:
                 out.error = str(res.get("error") or f"状态 {res.get('status')}，没有内容")
+                denied = [str(d.get("display_name") or d.get("action") or "") for d in res.get("denied_actions") or [] if isinstance(d, dict)]
+                if denied and not res.get("error"):  # 想用一样这一步没放行的东西，agy 就此结束了
+                    out.denied = [d for d in denied if d]
+                    out.error = f"它想用「{'、'.join(out.denied)}」，这一步没有放行，命令行就此结束，没有给出回答"
+
+    def run(self, prompt, cwd, *, write, light=False, session=None, schema=None, cancel, progress, total_timeout, scratch):
+        """被拒了一个动作就空手结束的那种情况，接着同一段对话再问一次：告诉它那样东西用不了，换别的办法把事做完。只补这一次。"""
+        first = super().run(prompt, cwd, write=write, light=light, session=session, schema=schema, cancel=cancel, progress=progress, total_timeout=total_timeout, scratch=scratch)
+        denied = getattr(first, "denied", None)
+        if first.ok or not denied or not first.session or cancel.is_set():
+            return first
+        again = (f"你刚才想用「{'、'.join(denied)}」，这一步不能用，已经替你拒绝了。不要再试它，换别的办法把刚才那件事做完，然后直接给出最终的回答；"
+                 "实在做不了，就照实说卡在哪一步。")
+        second = super().run(again, cwd, write=write, light=light, session=first.session, schema=schema, cancel=cancel, progress=progress, total_timeout=total_timeout, scratch=scratch)
+        second.seconds += first.seconds
+        second.tokens_in, second.tokens_out = second.tokens_in + first.tokens_in, second.tokens_out + first.tokens_out
+        return second
 
     pool = "gemini"  # 只看自己那一份额度
 

@@ -584,8 +584,8 @@ function turnView(t, last, old) {
   if (t.changed.length && t.status !== "running") out.push(changeCard(t));
   if (t.status === "waiting_plan") out.push(h("div", { className: "card" }, h("p", {}, "计划可以吗？想改就直接在下面回复。"), h("div", { className: "row" }, h("button", { className: "primary", onclick: act(() => api(`runs/${run.id}/plan`, { approve: true })) }, "按计划开工"))));
   if (t.status === "waiting_site") { const pick = (choice) => act(() => api(`runs/${run.id}/site`, { choice })); out.push(t.ask_do
-    ? h("div", { className: "card" }, h("p", { className: "warn" }, t.ask_always ? "它想用一个插件里的工具，同意吗？" : "它准备做一件可能收不回来的事，同意吗？"), h("p", { style: "margin-top:8px; white-space:pre-wrap" }, t.ask_do),
-      h("p", { className: "small soft", style: "margin-top:8px" }, t.ask_always ? "同意后，这个对话里它再用这个工具就不问了。两分钟不选就当不同意。" : "可以先在右侧的浏览器里看一眼它填的内容。同意只管这一下；两分钟不选就当不同意。"),
+    ? h("div", { className: "card" }, h("p", { className: "warn" }, t.ask_always ? "它想用一个插件里的工具，同意吗？" : t.ask_do.startsWith("下载文件") ? "它想下载一个文件，同意吗？" : "它准备做一件可能收不回来的事，同意吗？"), h("p", { style: "margin-top:8px; white-space:pre-wrap; overflow-wrap:anywhere" }, t.ask_do),
+      h("p", { className: "small soft", style: "margin-top:8px" }, t.ask_always ? "同意后，这个对话里它再用这个工具就不问了。两分钟不选就当不同意。" : t.ask_do.startsWith("下载文件") ? "文件先存在这一轮的改动里，你点“应用”才进你的项目。星枢只保存，不运行。同意只管这一个文件；两分钟不选就当不同意。" : "可以先在右侧的浏览器里看一眼它填的内容。同意只管这一下；两分钟不选就当不同意。"),
       h("div", { className: "row" }, h("button", { className: "primary", onclick: pick("once") }, "同意"), t.ask_always && h("button", { onclick: pick("always") }, "以后都允许这个工具"), h("button", { onclick: pick("deny") }, "不同意")))
     : h("div", { className: "card" }, h("p", { className: "warn" }, `它要在 ${t.ask_site} 上替你操作，允许吗？`),
       h("p", { className: "small soft", style: "margin-top:8px" }, "允许后，它能读这个网站上的页面，在上面点击和输入，你在右侧能看到每一步。保存、提交这类收不回来的操作，点之前会再问你一次；登录、输密码、付款、下单它不会代做。两分钟不选就当不允许。"),
@@ -1266,6 +1266,8 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
       h("div", { className: "cf-row" }, num(c, "idle_timeout_s", "没动静就换人", "它这么多秒一个字都不出，就当卡住了，终止并换下一家。", "秒"), num(c, "context_tokens", "一次能装", "它一次最多能读多少 token。星枢据此决定对话多长时压缩。0 是不知道。", "token")),
       tip(h("label", { className: "cft wide" }, h("span", {}, "程序路径"), h("input", { type: "text", value: c.bin, placeholder: "留空自动查找", oninput: (e) => { c.bin = e.target.value.trim(); touched(); } })), "它的命令行程序在哪。一般不用填，星枢会自己找；找不到时才指给它。"),
       id === "claude" && sw(c, "allow_commands", "允许它自己运行命令", "Claude Code 的 auto 模式：写代码时可以自己跑命令（比如装依赖、跑测试）。关着更稳妥。"),
+      id === "gemini" && sw(c, "allow_commands", "允许它自己运行命令", "写代码时可以自己跑命令（比如装依赖、跑测试、用 curl 下载）。关着时命令一律不放行，它只能读写文件。关着更稳妥。"),
+      id === "gpt" && sw(c, "allow_commands", "允许它的命令直接联网", "它写代码时本来就在沙箱里跑命令。关着时，要联网的命令先被沙箱拦下，再由 Codex 自己的审核决定放不放；开了就直接放行，装依赖更顺。关着更稳妥。"),
       h("div", { className: "slide-acts" },
         h("button", { onclick: act(async () => { out.textContent = "正在发一句最短的话……"; const r = await api(`bodies/${id}/test`, {}); out.textContent = r.ok ? `通了，用时 ${r.seconds} 秒：${r.text}` : `没通：${r.error}`; }) }, "试一句"),
         h("button", { onclick: act(async () => { S = await api(`bodies/${id}/wake`, {}); side(); live(); }) }, "重新检测"),

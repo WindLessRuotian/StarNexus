@@ -971,10 +971,10 @@ class BrowserControl(Base):
         self.assertTrue(any(a.startswith("mcp_servers.xs_browser.env=") and 'XS_BROWSER_KEY="k"' in a for a in args))
         self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
         gem = Gemini(DEFAULTS["bodies"]["gemini"])
-        self.assertIn("mcp(*)", gem.args(False, "", None, None)[gem.args(False, "", None, None).index("--settings") + 1], "平时一个外部工具都不给")
+        rules = lambda write=False: json.loads(gem.args(write, "", None, None)[gem.args(write, "", None, None).index("--settings") + 1])["permissions"]
+        self.assertEqual(rules(), {"deny": ["write_file(*)", "command(*)", "mcp(xs_browser/*)", "mcp(xs_plugins/*)"], "allow": ["mcp(xs_web/*)"]}, "平时只给读网页这一个，浏览器和插件明说不给")
         gem.browser = key
-        rules = json.loads(gem.args(False, "", None, None)[gem.args(False, "", None, None).index("--settings") + 1])["permissions"]
-        self.assertEqual(rules, {"deny": ["write_file(*)", "command(*)"], "allow": ["mcp(xs_browser/*)"]})
+        self.assertEqual(rules(), {"deny": ["write_file(*)", "command(*)", "mcp(xs_plugins/*)"], "allow": ["mcp(xs_browser/*)", "mcp(xs_web/*)"]})
         self.assertEqual(gem.env()["XS_BROWSER_KEY"], "k")
 
 
@@ -1196,9 +1196,122 @@ class PluginTools(Base):
         gem = Gemini(DEFAULTS["bodies"]["gemini"])
         gem.__dict__.update(both)
         rules = lambda write: json.loads(gem.args(write, "", None, None)[gem.args(write, "", None, None).index("--settings") + 1])["permissions"]
-        self.assertEqual(rules(False), {"deny": ["write_file(*)", "command(*)"], "allow": ["mcp(xs_browser/*)", "mcp(xs_plugins/*)"]})
-        self.assertEqual(rules(True), {"allow": ["mcp(xs_browser/*)", "mcp(xs_plugins/*)"]})
+        self.assertEqual(rules(False), {"deny": ["write_file(*)", "command(*)"], "allow": ["mcp(xs_browser/*)", "mcp(xs_plugins/*)", "mcp(xs_web/*)"]})
+        self.assertEqual(rules(True), {"deny": ["command(*)"], "allow": ["mcp(xs_browser/*)", "mcp(xs_plugins/*)", "mcp(xs_web/*)"]}, "可写时命令也要明说不给，不然它一试就整轮白跑")
         self.assertEqual((gem.env()["XS_PLUGINS_KEY"], gem.env()["XS_BROWSER_KEY"]), ("p", "b"))
+
+
+class Saving(unittest.TestCase):
+    """下载文件：问过用户才下，只保存不运行，落在这一步的目录里。"""
+
+    def setUp(self):
+        import http.server
+        from tribody import web_mcp
+        from tribody.downloads import Downloads
+        self.tmp = Path(tempfile.mkdtemp(prefix="xs-save-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        pages = {"/a.zip": (b"PK" + b"x" * 5000, {}), "/named": (b"hello", {"Content-Disposition": 'attachment; filename="report final.pdf"'}),
+                 "/setup.exe": (b"MZ" + b"0" * 100, {}), "/big": (b"y" * 4096, {})}
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body, extra = pages.get(self.path, (None, {}))
+                self.send_response(200 if body is not None else 404)
+                if body is not None:
+                    self.send_header("Content-Length", str(len(body)))
+                    for k, v in extra.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if body is not None:
+                    self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+        threading.Thread(target=self.site.serve_forever, daemon=True).start()
+        self.addCleanup(self.site.server_close)
+        self.addCleanup(self.site.shutdown)
+        self.base = f"http://127.0.0.1:{self.site.server_address[1]}"
+        patch = mock.patch.object(web_mcp, "check", lambda url: url)  # 测试用的网站在本机，平时这种地址是不让碰的
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.dl, self.asked, self.log, self.answer = Downloads(), [], [], "once"
+        self.env = self.dl.open(self.work, self.log.append, lambda what: self.asked.append(what) or self.answer)
+
+    def test_asks_first_then_saves_into_the_step_folder(self):
+        got = self.dl.save(self.env["XS_WEB_KEY"], self.base + "/a.zip")
+        self.assertEqual((self.work / "downloads" / "a.zip").stat().st_size, 5002)
+        self.assertIn("downloads/a.zip", got["text"])
+        self.assertIn("没有运行", got["text"])
+        self.assertEqual(len(self.asked), 1)
+        self.assertTrue(self.asked[0].startswith("下载文件\n网址：" + self.base + "/a.zip\n大小：5 KB\n存到：downloads/a.zip"))
+        self.assertNotIn("可以直接运行", self.asked[0])
+        self.assertEqual(self.log, ["下载 a.zip（5 KB）"])
+        self.dl.save(self.env["XS_WEB_KEY"], self.base + "/a.zip")
+        self.assertTrue((self.work / "downloads" / "a (2).zip").is_file(), "同名的不覆盖")
+
+    def test_user_says_no(self):
+        self.answer = "deny"
+        with self.assertRaisesRegex(Refused, "没有同意"):
+            self.dl.save(self.env["XS_WEB_KEY"], self.base + "/a.zip")
+        self.assertFalse((self.work / "downloads").exists(), "不同意就什么都不留下")
+
+    def test_names_cannot_escape_the_folder(self):
+        up = "." + "." + "\\"  # 往上一层的写法
+        self.dl.save(self.env["XS_WEB_KEY"], self.base + "/a.zip", up + up + "evil/x:y?.zip")
+        self.assertEqual([p.name for p in (self.work / "downloads").iterdir()], ["x_y_.zip"])
+        self.assertEqual([p.name for p in self.work.iterdir()], ["downloads"])
+        self.dl.save(self.env["XS_WEB_KEY"], self.base + "/named")
+        self.assertTrue((self.work / "downloads" / "report final.pdf").is_file(), "没给名字就用网站给的")
+        from tribody.downloads import clean
+        self.assertEqual([clean(n) for n in ("", ". .", "con.txt", "a/b/c.txt", "%E4%B8%AD.txt")], ["download", "download", "_con.txt", "c.txt", "中.txt"])
+
+    def test_runnable_files_are_flagged_and_never_run(self):
+        self.dl.save(self.env["XS_WEB_KEY"], self.base + "/setup.exe")
+        self.assertIn("可以直接运行的文件", self.asked[0])
+        self.assertIn("不会运行", self.asked[0])
+        self.assertEqual((self.work / "downloads" / "setup.exe").read_bytes()[:2], b"MZ")
+
+    def test_limits_and_dead_ends(self):
+        from tribody import downloads
+        with mock.patch.object(downloads, "MAX_BYTES", 1000):
+            with self.assertRaisesRegex(Refused, "超过了"):
+                self.dl.save(self.env["XS_WEB_KEY"], self.base + "/big")
+        self.assertEqual(self.asked, [], "太大的不问，直接不下")
+        with self.assertRaisesRegex(Refused, "404"):
+            self.dl.save(self.env["XS_WEB_KEY"], self.base + "/nope")
+        self.dl.close(self.env)
+        with self.assertRaisesRegex(Refused, "已经结束"):
+            self.dl.save(self.env["XS_WEB_KEY"], self.base + "/a.zip")
+        with self.assertRaisesRegex(Refused, "已经结束"):
+            self.dl.save("乱写的口令", self.base + "/a.zip")
+
+    def test_tool_only_appears_when_the_step_may_write(self):
+        from tribody import web_mcp
+        said = lambda msg: web_mcp.handle({"jsonrpc": "2.0", "id": 1, **msg})["result"]
+        with mock.patch.dict(os.environ, {"XS_WEB_URL": "", "XS_WEB_KEY": ""}):
+            self.assertEqual([t["name"] for t in said({"method": "tools/list"})["tools"]], ["web_read"])
+            no = said({"method": "tools/call", "params": {"name": "web_save", "arguments": {"url": self.base + "/a.zip"}}})
+            self.assertTrue(no["isError"])
+            self.assertIn("不能下载", no["content"][0]["text"])
+        with mock.patch.dict(os.environ, {"XS_WEB_URL": "http://127.0.0.1:1", "XS_WEB_KEY": "k"}):
+            self.assertEqual([t["name"] for t in said({"method": "tools/list"})["tools"]], ["web_read", "web_save"])
+            with mock.patch.object(web_mcp, "save", return_value={"text": "已保存到 downloads/a.zip"}) as sent:
+                ok = said({"method": "tools/call", "params": {"name": "web_save", "arguments": {"url": "https://e.com/a.zip", "name": "b.zip"}}})
+            self.assertEqual((ok["isError"], ok["content"][0]["text"], sent.call_args.args), (False, "已保存到 downloads/a.zip", ("https://e.com/a.zip", "b.zip")))
+
+    def test_every_cli_carries_the_tool_in_a_writing_step(self):
+        key = {"XS_WEB_URL": "http://127.0.0.1:1", "XS_WEB_KEY": "k"}
+        for cls, name in ((Claude, "claude"), (Codex, "gpt"), (Gemini, "gemini")):
+            body = cls(DEFAULTS["bodies"][name])
+            body.web = key
+            self.assertEqual([(n, cmd[-1], step) for n, cmd, _, step in body.servers()], [("xs_web", "web-mcp", key)], name)
+            self.assertEqual(body.env()["XS_WEB_KEY"], "k")
+        gem = Gemini(DEFAULTS["bodies"]["gemini"])
+        self.assertEqual([step for *_, step in gem.servers()], [{}], "只读的步骤里 Gemini 照样有读网页，但没有口令，下载不了")
 
 
 class Adapters(unittest.TestCase):
@@ -1212,6 +1325,77 @@ class Adapters(unittest.TestCase):
         self.assertNotIn("--mode", Gemini(cfg["gemini"]).args(False, "", None, None))
         self.assertNotIn("--dangerously-skip-permissions", " ".join(
             sum((c(cfg[n]).args(True, "", None, None) for c, n in ((Claude, "claude"), (Codex, "gpt"), (Gemini, "gemini"))), [])))
+
+    def test_everyone_can_read_the_web_by_default(self):
+        """三家默认都能上网查：Claude 自带搜索和读网页；GPT 的搜索要开成实时的；Gemini 自己打不开网址，星枢给它一个读网页的工具。"""
+        cfg = DEFAULTS["bodies"]
+        claude = Claude(cfg["claude"]).args(False, "", None, None)
+        self.assertIn("WebSearch,WebFetch", claude[claude.index("--tools") + 1])
+        for write, session in ((False, None), (True, None), (True, "abc")):
+            gpt = Codex(cfg["gpt"]).args(write, "", session, None)
+            self.assertEqual(gpt[gpt.index("--web-search") + 1], "live")
+            self.assertLess(gpt.index("--web-search"), gpt.index("resume") if session else len(gpt))
+        gem = Gemini(cfg["gemini"])
+        self.assertEqual([(name, cmd[-1]) for name, cmd, *_ in gem.servers()], [("xs_web", "web-mcp")])
+        self.assertIn("web_read", gem.hint)
+        rules = lambda body, write: json.loads(body.args(write, "", None, None)[body.args(write, "", None, None).index("--settings") + 1])["permissions"]
+        self.assertEqual(rules(gem, True), {"deny": ["mcp(xs_browser/*)", "mcp(xs_plugins/*)", "command(*)"], "allow": ["mcp(xs_web/*)"]})
+        free = Gemini({**cfg["gemini"], "allow_commands": True})
+        self.assertEqual(rules(free, True), {"deny": ["mcp(xs_browser/*)", "mcp(xs_plugins/*)"], "allow": ["mcp(xs_web/*)", "command(*)"]}, "设置里允许运行命令时才放行")
+        stand_in = Gemini({**cfg["gemini"], "command": ["x"]})  # 演练用的替身不用挂
+        self.assertEqual((stand_in.servers(), stand_in.hint, rules(stand_in, False)["deny"][-1]), ([], "", "mcp(*)"))
+        self.assertEqual(tool_line("call_mcp_tool", {"ServerName": "xs_web", "ToolName": "web_read", "Arguments": {"url": "https://example.com/a"}}), "读网页 https://example.com/a")
+        self.assertEqual(tool_line("call_mcp_tool", {"ServerName": "xs_web", "ToolName": "web_save", "Arguments": {"url": "https://example.com/a.zip"}}), "", "下载由星枢自己记一行，不重复")
+        on = Codex({**cfg["gpt"], "allow_commands": True})
+        self.assertIn("sandbox_workspace_write.network_access=true", on.args(True, "", None, None))
+        self.assertNotIn("sandbox_workspace_write.network_access=true", on.args(False, "", None, None), "只读的步骤不放开")
+        self.assertNotIn("sandbox_workspace_write.network_access=true", Codex(cfg["gpt"]).args(True, "", None, None), "默认关着")
+
+    def test_web_reader_only_reads_public_pages(self):
+        from tribody import web_mcp
+        for bad in ("file:///c:/x", "ftp://example.com/", "http://127.0.0.1:8778/", "http://localhost/", "http://192.168.1.1/", "http://[::1]/", "javascript:alert(1)", ""):
+            with self.assertRaises(web_mcp.Refused, msg=bad):
+                web_mcp.check(bad)
+        title, text = web_mcp.to_text("<html><head><title> 发布  页 </title><style>p{}</style></head><body><h1>v1</h1><script>steal()</script>"
+                                      "<p>下载 <a href='/dl'>安装包</a></p><table><tr><td>a</td><td>b</td></tr></table><p>&lt;b&gt;</p></body></html>", "https://e.com/x/")
+        self.assertEqual((title, text), ("发布 页", "v1\n\n下载 安装包 (https://e.com/dl)\n\n| a | b\n\n<b>"))
+        self.assertNotIn("steal", text)
+        said = lambda msg: web_mcp.handle({"jsonrpc": "2.0", "id": 1, **msg})["result"]
+        self.assertEqual([t["name"] for t in said({"method": "tools/list"})["tools"]], ["web_read"])
+        self.assertIsNone(web_mcp.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        refused = said({"method": "tools/call", "params": {"name": "web_read", "arguments": {"url": "http://127.0.0.1:1/"}}})
+        self.assertTrue(refused["isError"])
+        self.assertIn("本机或内网", refused["content"][0]["text"])
+        self.assertTrue(said({"method": "tools/call", "params": {"name": "other", "arguments": {}}})["isError"])
+        with mock.patch.object(web_mcp, "fetch", return_value=("https://e.com/", "text/plain", "字" * 45000)):
+            first = web_mcp.web_read("https://e.com/")
+            self.assertIn("用 offset=20000 接着读", first)
+            self.assertNotIn("接着读", web_mcp.web_read("https://e.com/", 40000))
+        with mock.patch.object(web_mcp, "fetch", return_value=("https://e.com/a.json", "application/json", '{"tag_name":"v1"}')):
+            self.assertIn('"tag_name": "v1"', web_mcp.web_read("https://e.com/a.json"))
+
+    def test_gemini_asks_again_when_a_denied_tool_ended_its_turn(self):
+        """取自本机 agy 的真实输出：想用一样没放行的东西时，它不报错，直接以 SUCCESS 结束、一个字都不说。"""
+        gem, out = Gemini(DEFAULTS["bodies"]["gemini"]), Result(False)
+        gem.on_event({"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": "", "num_turns": 1,
+                                                    "denied_actions": [{"action": "mcp", "display_name": "McpTool"}]}}, out, lambda *_: None)
+        self.assertEqual((out.ok, out.denied), (False, ["McpTool"]))
+        self.assertIn("没有放行", out.error)
+        calls = []
+        def fake(self, prompt, cwd, **kw):
+            calls.append((prompt, kw["session"]))
+            if len(calls) == 1:
+                res = Result(False, status="error", error="x", session="c1", seconds=2.0, tokens_in=10, tokens_out=1)
+                res.denied = ["McpTool"]
+                return res
+            return Result(True, text="查到了", session="c1", seconds=3.0, tokens_in=20, tokens_out=5)
+        with mock.patch.object(Body, "run", fake):
+            res = gem.run("查一下", Path("."), write=False, cancel=threading.Event(), progress=lambda *_: None, total_timeout=10, scratch=Path("."))
+        self.assertEqual((res.ok, res.text, res.seconds, res.tokens_in, len(calls), calls[1][1]), (True, "查到了", 5.0, 30, 2, "c1"))
+        self.assertIn("McpTool", calls[1][0])
+        calls.clear()
+        with mock.patch.object(Body, "run", lambda self, prompt, cwd, **kw: calls.append(1) or Result(False, status="quota", error="额度用完")):
+            self.assertEqual((gem.run("查", Path("."), write=False, cancel=threading.Event(), progress=lambda *_: None, total_timeout=10, scratch=Path(".")).status, len(calls)), ("quota", 1), "别的失败不重问")
 
     def test_codex_resume_keeps_sandbox_before_subcommand(self):
         args = Codex(DEFAULTS["bodies"]["gpt"]).args(True, "", "abc", None)

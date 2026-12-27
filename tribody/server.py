@@ -464,6 +464,15 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
                     return self._json(200, {"error": str(exc)})
                 except (ValueError, AttributeError):
                     return self._json(400, {"error": "请求格式不对"})
+            if url.path == "/web-tool" and method == "POST":
+                # 下载文件：读网页的那个工具服务从这里进来，认的也是这一步专用的口令。问用户、存文件都在后台做。
+                try:
+                    body = json.loads(raw or b"{}")
+                    return self._json(200, app.engine.downloads.save(str(body.get("key", "")), str(body.get("url", "")), str(body.get("name") or "")))
+                except Refused as exc:
+                    return self._json(200, {"error": str(exc)})
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "请求格式不对"})
             if url.path == "/step-tools" and method == "POST":
                 # 转接插件的那个工具服务从这里进来，认的同样是这一步专用的口令。
                 try:
@@ -532,7 +541,7 @@ def make_server(app: App, port: int) -> ThreadingHTTPServer:
             super().server_bind()
 
     server = Server(("127.0.0.1", port), Handler)
-    app.engine.browser.url = app.engine.plugins.url = f"http://127.0.0.1:{server.server_address[1]}"  # 工具服务回来找星枢时用
+    app.engine.browser.url = app.engine.plugins.url = app.engine.downloads.url = f"http://127.0.0.1:{server.server_address[1]}"  # 工具服务回来找星枢时用
     return server
 
 

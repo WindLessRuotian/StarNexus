@@ -87,6 +87,9 @@ def main() -> int:
     if sys.argv[1:2] in (["browser-mcp"], ["plugins-mcp"]):  # 由三家命令行拉起：给模型提供操作内置浏览器的工具，或者转接用户装的插件
         from . import browser_mcp
         return browser_mcp.main(sys.argv[1] == "plugins-mcp")
+    if sys.argv[1:2] == ["web-mcp"]:  # 由命令行拉起：给自己打不开指定网址的模型一个“读网页”的工具
+        from . import web_mcp
+        return web_mcp.main()
     if sys.argv[1:2] == ["demo-cli"]:
         from . import demo_cli
         del sys.argv[1]

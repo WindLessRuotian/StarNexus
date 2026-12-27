@@ -55,10 +55,14 @@ DEFAULTS: dict[str, Any] = {
         "gpt": {
             "enabled": True, "bin": "", "model": "gpt-6.3-astra", "light_model": "", "saver_model": "gpt-6-luna",
             "effort": "medium", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 900, "context_tokens": 0,
+            # 它写代码时本来就在沙箱里跑命令。关：要联网的命令先被沙箱拦下，再由 Codex 自己的审核决定放不放。开：沙箱直接放开联网。
+            "allow_commands": False,
         },
         "gemini": {
             "enabled": True, "bin": "", "model": "gemini-4-neon-medium", "light_model": "", "saver_model": "",
             "effort": "", "reserve_pct": 10, "cap_5h": 0, "idle_timeout_s": 240, "context_tokens": 0,
+            # 关：命令一律不放行，只能读写文件。开：写代码的那一步可以自己跑命令。
+            "allow_commands": False,
         },
     },
     # 每个角色按顺序找人，前一个不可用就换下一个。
