@@ -24,6 +24,7 @@ from .governor import Governor
 from .documents import Library, keep
 from .notes import Notes
 from .downloads import Downloads
+from .packs import Packs
 from .plugins import Plugins
 from .process import run_stream
 from .router import DeepSeek, clean
@@ -65,6 +66,7 @@ class Engine:
         self.config, self.store, self.gov = config, store, governor
         self.data = data or data_dir()
         self.skills = Skills(self.data / "skills")
+        self.packs = Packs(self.data / "packs")
         self.deepseek = DeepSeek(self.data)
         self.viewer = Viewer(self.data / "cache")
         self.docs = Library(self.data / "library", store, self.viewer.office_pdf)
@@ -271,7 +273,10 @@ class Engine:
                 raise Stop("附件不见了，请重新添加")
             side = next((s for s in (path.with_name(path.name + ".text.md"), path.with_name(path.name + ".text.pdf")) if s.is_file()), path)
             kept.append({"name": path.name, "path": str(path), "image": path.suffix.lower() in IMAGES, "text": str(side) if side != path else ""})
-        return {"id": uuid.uuid4().hex[:8], "mode": mode, "text": text, "prompt": self.skills.expand(text), "options": clean, "files": kept}
+        prompt, skill = self.skills.expand(text), ""
+        if prompt == text:  # 不是自己写的技能：再看是不是装进来的技能包里的
+            prompt, skill = self.packs.expand(text)
+        return {"id": uuid.uuid4().hex[:8], "mode": mode, "text": text, "prompt": prompt, "skill": skill, "options": clean, "files": kept}
 
     def _config(self, options: dict[str, Any]) -> dict[str, Any]:
         cfg = self.config.get()
@@ -940,6 +945,8 @@ class Engine:
             body: Body = make(name, cfg)
             files = [Path(f["path"]) for t in run["turns"] for f in t["files"]] + [Path(s["path"]) for s in shots or []]
             body.folders = list(dict.fromkeys(p.parent for p in files if p.is_file()))
+            # 用过技能包里的技能：它的文件夹也放行，说明书里提到的参考资料和脚本都在那儿
+            body.folders += [Path(t["skill"]) for t in run["turns"] if t.get("skill") and Path(t["skill"]).is_dir() and Path(t["skill"]) not in body.folders]
             if run.get("digest") and Path(run["digest"]["file"]).is_file():
                 body.folders.append(Path(run["digest"]["file"]).parent)
             body.images = [Path(s["path"]) for s in shots] if shots else [Path(f["path"]) for f in turn["files"] if f["image"]]

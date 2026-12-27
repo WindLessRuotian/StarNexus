@@ -1245,6 +1245,149 @@ class PluginTools(Base):
         self.assertEqual((gem.env()["XS_PLUGINS_KEY"], gem.env()["XS_BROWSER_KEY"]), ("p", "b"))
 
 
+class SkillPacks(Base):
+    """技能包：从 GitHub 仓库或本机文件夹装进来的一组技能，勾上以后用 /名字 调。"""
+
+    FILES = {
+        "grill/SKILL.md": "---\nname: grill\ndescription: >\n  对着方案一轮轮追问，\n  直到问出没想清楚的地方。\n---\n# 追问\n先问目标，再问边界。\n",
+        "tools/draw/SKILL.md": "---\nname: \"draw\"\ndescription: 把想法画成图。Use when the user wants a diagram.\nlicense: MIT\n---\n先运行 `node bin/draw.mjs guide`，再写 JSON。\n",
+        "tools/draw/bin/draw.mjs": "console.log('guide')\n",
+        "tools/draw/references/types.md": "# 十种图\n",
+        "team/SKILL.md": "---\nname: team\ndescription: 把活派给别家的模型\n---\n只读的活：`codex exec -m x -s read-only \"任务\"`\n",
+        "docs/intro.md": "# 介绍，不是技能\n",
+        "node_modules/junk/SKILL.md": "---\nname: junk\n---\n不该被当成技能\n",
+    }
+
+    def folder(self, files=None):
+        root = self.tmp / "my-pack"
+        for rel, text in (files or self.FILES).items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        return root
+
+    def test_a_local_folder_becomes_a_pack_and_nothing_is_on_until_ticked(self):
+        packs = self.eng.packs
+        name = packs.add(str(self.folder()))
+        (pack,) = packs.all()
+        self.assertEqual((name, pack["name"], pack["source"]), ("my-pack", "my-pack", str(self.tmp / "my-pack")))
+        got = {s["name"]: s for s in pack["skills"]}
+        self.assertEqual(sorted(got), ["draw", "grill", "team"], "node_modules 里的不算，docs 也不是技能")
+        self.assertEqual(got["grill"]["description"], "对着方案一轮轮追问， 直到问出没想清楚的地方。")
+        self.assertEqual((got["grill"]["scripts"], got["draw"]["scripts"], got["team"]["calls"], got["draw"]["calls"], got["draw"]["path"]), (False, True, True, False, "tools/draw"))
+        self.assertEqual([s["picked"] for s in pack["skills"]], [False, False, False], "装完一个都不启用")
+        self.assertEqual(packs.expand("/draw 画个登录流程"), ("/draw 画个登录流程", ""), "没勾的用不了")
+        packs.pick(name, ["draw", "没有这个"])
+        said, home = packs.expand("/draw 画个登录流程")
+        self.assertEqual(Path(home), (self.eng.data / "packs" / "my-pack" / "tools" / "draw").resolve())
+        for part in ("先运行 `node bin/draw.mjs guide`", str(home), "用户的要求：\n画个登录流程", "不要假装跑过", "<技能说明>"):
+            self.assertIn(part, said)
+        self.assertNotIn("license", said.split("<技能说明>")[0])
+        self.assertTrue((Path(home) / "bin" / "draw.mjs").is_file())
+        self.assertFalse((self.eng.data / "packs" / "my-pack" / "node_modules").exists())
+        self.assertIn("这是它交给模型的", "这是它交给模型的" if "先运行" in packs.text(name, "draw") else "")
+        (self.tmp / "my-pack" / "new" / "SKILL.md").parent.mkdir()
+        (self.tmp / "my-pack" / "new" / "SKILL.md").write_text("---\nname: new\n---\n新加的\n", encoding="utf-8")
+        packs.update(name)
+        self.assertEqual({s["name"]: s["picked"] for s in packs.all()[0]["skills"]}, {"draw": True, "grill": False, "new": False, "team": False}, "更新后原来勾的还在，新来的不勾")
+        packs.remove(name)
+        self.assertEqual((packs.all(), packs.expand("/draw x")), ([], ("/draw x", "")))
+
+    def zipped(self, files):
+        import io, zipfile
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as box:
+            for rel, text in files.items():
+                box.writestr(rel, text)
+        return raw.getvalue()
+
+    def github(self, archives):
+        """假的 GitHub：按“仓库/版本”给压缩包，没有的回 404。"""
+        from tribody import packs
+
+        class Fake(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                raw = archives.get(self.path.strip("/"))
+                self.send_response(200 if raw else 404)
+                self.send_header("Content-Length", str(len(raw or b"")))
+                self.end_headers()
+                self.wfile.write(raw or b"")
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        patch = mock.patch.object(packs, "ARCHIVE", f"http://127.0.0.1:{srv.server_address[1]}/{{owner}}/{{repo}}/{{ref}}")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_github_repo_is_downloaded_and_only_the_skills_are_kept(self):
+        from tribody.packs import Refused as No
+        up = "." + "."
+        repo = {f"skills-abc123/{rel}": text for rel, text in self.FILES.items()}
+        repo.update({"skills-abc123/website/big.html": "<html>" + "x" * 5000, "skills-abc123/README.md": "# 仓库说明", f"skills-abc123/grill/{up}/{up}/{up}/evil.txt": "跳出去",
+                     "skills-abc123/grill/notes.md": "追问的例子"})
+        self.github({"nagi/skills/HEAD": self.zipped(repo), "nagi/skills/dev": self.zipped({"skills-dev/solo/SKILL.md": "---\nname: solo\n---\n只有一个\n"}),
+                     "one/skill/HEAD": self.zipped({"skill-1/SKILL.md": "---\nname: whole\n---\n整个仓库就是一个技能\n", "skill-1/scripts/run.py": "print(1)\n", "skill-1/.github/x.yml": "a: 1\n"}),
+                     "no/skills/HEAD": self.zipped({"x-1/README.md": "没有技能"})})
+        packs = self.eng.packs
+        name = packs.add("https://github.com/nagi/skills")
+        root = self.eng.data / "packs" / name
+        self.assertEqual((name, sorted(s["name"] for s in packs.all()[0]["skills"])), ("nagi-skills", ["draw", "grill", "team"]))
+        kept = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+        self.assertEqual(kept, ["grill/SKILL.md", "grill/notes.md", "team/SKILL.md", "tools/draw/SKILL.md", "tools/draw/bin/draw.mjs", "tools/draw/references/types.md"], "只留技能自己文件夹里的东西")
+        self.assertFalse(any(p.name == "evil.txt" for p in self.tmp.rglob("evil.txt")), "压缩包里往上跳的路径不要")
+        self.assertEqual(packs.add("nagi/skills.git"), "nagi-skills", "同一个仓库再装一次就是更新")
+        self.assertEqual(packs.add("https://github.com/one/skill/"), "one-skill")
+        whole = next(p for p in packs.all() if p["name"] == "one-skill")
+        self.assertEqual([(s["name"], s["scripts"], s["path"]) for s in whole["skills"]], [("whole", True, ".")], "说明书在最外层：整个仓库是一个技能")
+        self.assertFalse((self.eng.data / "packs" / "one-skill" / ".github").exists())
+        for bad, why in (("no/skills", "没有找到技能"), ("ghost/repo", "没有这个仓库"), ("随便写点什么", "没看懂这个地址"), ("", "填一个")):
+            with self.assertRaisesRegex(No, why):
+                packs.add(bad)
+        self.assertEqual(sorted(p["name"] for p in packs.all()), ["nagi-skills", "one-skill"], "没装成的不留下东西")
+        from tribody import packs as mod
+        with mock.patch.object(mod, "MAX_ZIP", 100):
+            with self.assertRaisesRegex(No, "太大了"):
+                packs.add("nagi/skills")
+        self.assertTrue((root / "grill" / "SKILL.md").is_file(), "更新没成，原来装的还在")
+
+    def test_using_a_pack_skill_hands_the_manual_and_its_folder_to_the_model(self):
+        name = self.eng.packs.add(str(self.folder()))
+        self.eng.packs.pick(name, ["draw", "grill"])
+        made, real, seen = [], make, self.prompts_seen() if hasattr(self, "prompts_seen") else None
+        with mock.patch("tribody.engine.make", side_effect=lambda who, cfg: made.append(real(who, cfg)) or made[-1]):
+            rid = self.eng.create("solo", "/draw 画个登录流程", str(self.repo), {"body": "claude"})["id"]
+            self.wait(rid, "idle")
+        turn = self.eng.get(rid)["turns"][-1]
+        home = (self.eng.data / "packs" / name / "tools" / "draw").resolve()
+        self.assertEqual((Path(turn["skill"]), turn["text"]), (home, "/draw 画个登录流程"))
+        self.assertIn("<技能说明>", turn["prompt"])
+        self.assertIn(home, made[-1].folders, "技能的文件夹放行给命令行，参考资料和脚本都在里面")
+        self.eng.skills.save("grill", "这是我自己写的追问")
+        self.assertEqual(self.eng._message("solo", "/grill 这个方案", "", None, None)["prompt"], "这是我自己写的追问\n\n这个方案", "同名时用自己写的")
+        self.assertEqual(self.eng._message("solo", "/没有这个 你好", "", None, None)["skill"], "")
+
+    def test_the_overall_command_switch_opens_commands_for_all_three(self):
+        cfg = self.app.config
+        self.assertFalse(cfg.get()["workflow"]["commands"])
+        off = {b: make(b, {**cfg.get(), "bodies": {**cfg.get()["bodies"], b: {**cfg.get()["bodies"][b], "command": None}}}) for b in BODIES}
+        self.assertEqual([bool(x.cfg.get("allow_commands")) for x in off.values()], [False, False, False])
+        cfg.update({"workflow": {"commands": True}})
+        on = {b: make(b, {**cfg.get(), "bodies": {**cfg.get()["bodies"], b: {k: v for k, v in cfg.get()["bodies"][b].items() if k != "command"}}}) for b in BODIES}
+        claude, gpt, gem = (on[b].args(True, "", None, None) for b in ("claude", "gpt", "gemini"))
+        self.assertEqual(claude[claude.index("--permission-mode") + 1], "auto")
+        self.assertIn("sandbox_workspace_write.network_access=true", gpt)
+        self.assertIn("command(*)", json.loads(gem[gem.index("--settings") + 1])["permissions"]["allow"])
+        reading = on["claude"].args(False, "", None, None)
+        self.assertNotIn("Bash", " ".join(reading), "只是回答问题的步骤始终不能运行命令")
+        self.assertNotIn("--dangerously-skip-permissions", " ".join(claude + gpt + gem))
+        with self.assertRaises(ValueError):
+            cfg.update({"workflow": {"commands": "yes"}})
+
+
 class Saving(unittest.TestCase):
     """下载文件：问过用户才下，只保存不运行，落在这一步的目录里。"""
 
@@ -2966,6 +3109,22 @@ class Http(Base):
         data = res.read()
         con.close()
         return res.status, data
+
+    def test_skill_packs_over_http(self):
+        token = {"X-TriBody-Token": self.app.token}
+        src = self.tmp / "my-pack" / "grill"
+        src.mkdir(parents=True)
+        (src / "SKILL.md").write_text("---\nname: grill\ndescription: 追问\n---\n先问目标。\n", encoding="utf-8")
+        post = lambda body: self.call("/api/packs", body, **token)
+        code, raw = post({"add": str(src.parent)})
+        state = json.loads(raw)
+        self.assertEqual((code, state["added"], [(s["name"], s["picked"]) for s in state["packs"][0]["skills"]]), (200, "my-pack", [("grill", False)]))
+        self.assertEqual(json.loads(post({"name": "my-pack", "skill": "grill", "read": True})[1])["text"].splitlines()[-1], "先问目标。")
+        self.assertTrue(json.loads(post({"name": "my-pack", "pick": ["grill"]})[1])["packs"][0]["skills"][0]["picked"])
+        code, raw = post({"add": "这不是地址"})
+        self.assertEqual((code, "没看懂这个地址" in json.loads(raw)["error"]), (400, True))
+        self.assertEqual(json.loads(post({"name": "my-pack", "delete": True})[1])["packs"], [])
+        self.assertEqual(self.call("/api/packs", {"add": str(src.parent)})[0], 403, "没有页面令牌不能装")
 
     def test_guards(self):
         token = {"X-TriBody-Token": self.app.token}

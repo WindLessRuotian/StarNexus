@@ -94,6 +94,9 @@ DEFAULTS: dict[str, Any] = {
         "dual_plan": True,
         # 审查不过时返工几次；最后一次返工之后做最后审查，仍有意见就交给用户定。
         "max_rounds": 1,
+        # 总的命令开关（输入框里文件夹右边那个）。开：三家在动手的步骤里都可以自己运行命令，不再一条一条问；
+        # 带脚本的技能包靠它才跑得起来。关：各家按自己那一页的开关来。只是回答问题的步骤始终不能运行命令。
+        "commands": False,
         # 记项目笔记、压缩长对话这类纯文字的杂活，有 DeepSeek 的 key 时交给它做，省下三家的额度；它做不了时照旧由三家来。
         # 开着的话，对话的原文会发给 DeepSeek（一眼能认出的密钥会先抹掉）。
         "deepseek_chores": True,
@@ -290,6 +293,8 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
     flow["max_rounds"] = _int(flow["max_rounds"], 0, 5, "返工轮数")
     if not isinstance(flow["takeover"], bool):
         raise ValueError("返工后换一家接手必须是开或关")
+    if not isinstance(flow["commands"], bool):
+        raise ValueError("允许运行命令必须是开或关")
     if not isinstance(flow["deepseek_chores"], bool):
         raise ValueError("把杂活交给 DeepSeek 必须是开或关")
     flow["step_timeout_s"] = _int(flow["step_timeout_s"], 10, 86400, "单步超时")

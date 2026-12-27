@@ -353,3 +353,8 @@ main:has(.home) .head { border-color: transparent; position: relative; z-index: 
 :root[data-idle] .stand, :root[data-idle] .mascot, :root[data-idle] .meet-art { animation-play-state: paused !important; }
 /* 入场只演第一次：以后回首页，立绘和星枢娘直接站好（照常轻轻摆动），问话直接在那儿 */
 [data-met] .stand { animation: stand-sway var(--pace, 7s) ease-in-out var(--beat, 0s) infinite; } [data-met] .mascot { animation: stand-sway 6.8s ease-in-out -2s infinite; } [data-met] .home .greet h2 { animation: none; }
+/* 输入框里的总命令开关：关着时和旁边的文件夹一样不起眼，开着时用警示色，一眼看得出来 */
+.opts .cmd b { font: 600 11px/1 ui-monospace, Consolas, monospace; opacity: .7; } .opts .cmd.on { color: var(--warn); } .opts .cmd.on b { opacity: 1; }
+/* 技能包里的一个技能：勾选框、名字、两种提醒、看说明，下面一行是它自己写的说明 */
+.pack-skill { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 7px 0 0; margin-top: 7px; border-top: 1px solid var(--line); } .pack-skill > p { flex-basis: 100%; margin: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.pack-skill .check { margin: 0; } .pack-skill .tag { font-size: 11.5px; padding: 1px 7px; border-radius: 99px; border: 1px solid currentColor; } .pack-skill button.small { margin-left: auto; padding: 1px 8px; font-size: 12.5px; }

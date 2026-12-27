@@ -346,8 +346,20 @@ function composer(key) {
       fields: [{ label: "笔记", value: got.text, rows: 14, hint: "还没有笔记。做完一个任务后会自动出现，也可以自己先写几条。" }] });
     if (v) { await api("notes", { workspace: path, text: v[0] }); toast("已保存"); }
   }
-  const skills = (anchor) => menu(anchor, [...S.skills.map((s) => ({ label: "/" + s.name, hint: s.text.slice(0, 46), run: () => { box.value = `/${s.name} ${box.value.replace(/^\/\S*\s*/, "")}`; d.text = box.value; size(); box.focus(); } })),
+  // / 菜单：你自己写的技能，加上装进来的技能包里勾选过的那些（同名时用你自己写的）
+  const packed = () => (S.packs || []).flatMap((p) => p.skills.filter((s) => s.picked && !S.skills.some((own) => own.name === s.name)).map((s) => ({ ...s, pack: p.name })));
+  const use = (name) => () => { box.value = `/${name} ${box.value.replace(/^\/\S*\s*/, "")}`; d.text = box.value; size(); box.focus(); };
+  const skills = (anchor) => menu(anchor, [...S.skills.map((s) => ({ label: "/" + s.name, hint: s.text.slice(0, 46), run: use(s.name) })),
+    ...packed().map((s) => ({ label: "/" + s.name, hint: `${s.scripts ? "要运行脚本 · " : ""}${s.description || s.pack}`.slice(0, 46), run: use(s.name) })),
     null, { label: "管理技能", run: () => go("#/models") }], { up: true, wide: true });
+  // 总的命令开关：打开以后三家在动手的步骤里都能自己运行命令。打开前说清楚后果，关掉不用问。
+  const cmdSwitch = act(async () => {
+    const on = !S.config.workflow.commands;
+    if (on && !(await ask({ title: "允许模型运行命令？", ok: "打开", text: "打开以后，Claude、GPT、Gemini 在动手的步骤里（你用 @ 点名让它做，或者协作开发里写代码）可以自己运行命令，不再一条一条问你：装依赖、跑测试、运行技能包里的脚本、用命令下载东西都可以。\n\n命令是在你电脑上直接运行的，隔离副本管不住它：它能改动、删除项目以外的文件。只在需要时打开，用完关掉。\n\n只是回答问题的步骤仍然不能运行命令。这个开关对所有对话都生效。" }))) return;
+    S = await api("config", { workflow: { commands: on } });
+    toast(on ? "已打开：动手的步骤可以运行命令" : "已关闭：命令按各家自己的开关来");
+    draw();
+  });
 
   function draw() {
     const who = chosen(), pick = who && current(who), path = bound(), busy = route.page === "chat" && live(run);
@@ -355,6 +367,8 @@ function composer(key) {
     chips.replaceChildren(...d.files.map((f) => h("span", { className: "chip" }, f.thumb ? h("img", { src: f.thumb, alt: "" }) : icon("file", 14), h("span", {}, f.name), iconButton("close", `移除 ${f.name}`, () => { d.files = d.files.filter((x) => x !== f); draw(); }))));
     opts.replaceChildren(
       h("button", { title: path || "可以不选", onclick: (e) => folder(e.currentTarget) }, icon("folder", 15), h("span", {}, path ? base(path) : "不选文件夹")),
+      h("button", { className: `cmd${S.config.workflow.commands ? " on" : ""}`, "aria-pressed": String(!!S.config.workflow.commands), title: S.config.workflow.commands ? "现在：动手的步骤可以自己运行命令。点一下关掉" : "现在：模型不能自己运行命令（各家按自己的开关）。点一下打开", onclick: cmdSwitch },
+        h("b", { "aria-hidden": "true" }, ">_"), h("span", {}, S.config.workflow.commands ? "命令：开" : "命令：关")),
       h("button", { className: `right ${who || ""}`, title: "选谁来做，默认自动", onclick: (e) => pickModel(e.currentTarget, draw) }, who ? h("i", { className: "dot" }) : icon("spark", 14), h("span", {}, who ? modelName(who, pick.model) : "自动选模型"), who && pick.effort && h("b", {}, EFFORT[pick.effort] || pick.effort)));
     const empty = !box.value.trim() && !d.files.length, halt = busy && empty;
     btn.className = `send${halt ? " halt" : ""}`;
@@ -1001,6 +1015,32 @@ function pluginCards() {
     pluginsPage();
   });
   const said = (p) => ({ ok: `已连接，${p.tools.length} 个工具`, error: "没连上", unknown: "正在连接……", off: "已停用" }[p.state]);
+  // —— 技能包 —— 别人写好的一组技能（带 SKILL.md 的文件夹），从 GitHub 仓库或本机文件夹装进来。装完一个都不启用，要自己勾。
+  const packs = S.packs || [], pack = (body) => act(async () => { S = await api("packs", body); pluginsPage(); });
+  const addPack = act(async () => {
+    const v = await ask({ title: "添加技能包", ok: "下载并查看",
+      text: "技能包是别人写好的一组技能：每个技能是一份给模型看的说明书，有的还带参考资料和脚本。填 GitHub 上的仓库，或者本机的一个文件夹。星枢只下载、保存，不运行里面的任何东西；装完一个都不启用，你看过说明再勾。\n\n说明书本质上是一段给模型的指令，只装你信得过的。",
+      fields: [{ label: "GitHub 仓库，或者本机文件夹", hint: "例如 nagi-studio/skills，或者 D:\\skills\\my-pack" }] });
+    if (!v || !v[0].trim()) return;
+    toast("正在下载……");
+    S = await api("packs", { add: v[0] });
+    const got = (S.packs || []).find((p) => p.name === S.added);
+    toast(got ? `装好了，里面有 ${got.skills.length} 个技能。勾上要用的。` : "装好了");
+    pluginsPage();
+  });
+  const peek = (p, s) => act(async () => { const got = await api("packs", { name: p.name, skill: s.name, read: true }); await ask({ title: `/${s.name} 的说明书`, ok: "关闭", text: "这是它交给模型的原文，只能看，不能在这里改。", fields: [{ label: `${p.name} / ${s.path}`, value: got.text, rows: 18 }] }); });
+  const tick = (p, s, on) => pack({ name: p.name, pick: p.skills.filter((x) => (x.name === s.name ? on : x.picked)).map((x) => x.name) })();
+  const packCards = [h("div", { className: "row", style: "margin-top:18px" }, h("h3", { className: "grow" }, "技能包"), h("button", { onclick: addPack }, "添加技能包")),
+    !packs.length && h("p", { className: "small soft" }, "还没有技能包。技能包是别人写好的一组技能，从 GitHub 仓库装进来，勾上以后在输入框里打 / 就能用，三家都能用。"),
+    packs.map((p) => h("section", { className: "card" }, h("div", { className: "row" }, h("b", {}, p.name), h("span", { className: "soft small grow" }, `${p.skills.filter((s) => s.picked).length} / ${p.skills.length} 个在用`),
+        h("button", { onclick: pack({ name: p.name, pick: p.skills.filter((s) => !s.calls).map((s) => s.name) }) }, "全选"), h("button", { onclick: act(async () => { toast("正在更新……"); S = await api("packs", { name: p.name, update: true }); toast("已更新"); pluginsPage(); }) }, "更新"),
+        h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: `删除技能包 ${p.name}？`, text: "里面的技能都不能再用了。用过它们的旧对话不受影响。", ok: "删除", danger: true })) { S = await api("packs", { name: p.name, delete: true }); pluginsPage(); } }) }, "删除")),
+      h("p", { className: "small soft", style: "word-break:break-all" }, p.source),
+      p.skills.map((s) => h("div", { className: "pack-skill" }, h("label", { className: "check" }, h("input", { type: "checkbox", checked: s.picked, onchange: (e) => tick(p, s, e.target.checked) }), h("b", {}, "/" + s.name)),
+        s.scripts && h("span", { className: "tag warn", title: "它的说明书要模型去运行自带的脚本。要打开输入框里的命令开关，并用 @ 点名让一家来做，才跑得起来。" }, "要运行脚本"),
+        s.calls && h("span", { className: "tag warn", title: "它的说明书会让模型自己去调别家模型的命令行。这和星枢做的是同一件事，一起用会重复花额度，星枢的额度管理也管不到它。“全选”不会勾它。" }, "会调别家模型"),
+        h("button", { className: "plain small", onclick: peek(p, s) }, "看说明"),
+        h("p", { className: "small soft" }, s.description || "（它没有写说明）")))))];
   return [h("div", { className: "row" }, h("h3", { className: "grow" }, "插件"), h("button", { onclick: edit(null) }, "添加插件")),
     !S.plugins.length && h("p", { className: "small soft" }, "还没有插件。插件能给三家模型加上新的工具，比如读某个文件夹、查数据库、连你常用的服务。它们用的是通用的 MCP 格式，网上能找到很多现成的。"),
     S.plugins.map((p) => h("section", { className: "card" }, h("div", { className: "row" }, h("i", { className: `dot ${p.state === "ok" ? "" : "off"}`, style: p.state === "ok" ? "background:var(--good)" : "" }), h("b", {}, p.name), h("span", { className: "soft small grow", role: "status" }, said(p)),
@@ -1012,7 +1052,7 @@ function pluginCards() {
         h("label", { className: "check" }, h("input", { type: "checkbox", checked: p.build, onchange: (e) => send({ name: p.name, build: e.target.checked })() }), "写代码的那一步也能用"),
         h("select", { "aria-label": "什么时候问我", onchange: (e) => send({ name: p.name, ask: e.target.value })() }, Object.entries(ASKS).map(([id, label]) => h("option", { value: id, selected: p.ask === id }, label)))),
       p.allowed.length > 0 && h("p", { className: "small soft" }, `你选过“以后都允许”的工具：${p.allowed.join("、")}`),
-      p.tools.length > 0 && h("details", { className: "adv" }, h("summary", {}, "它提供的工具"), p.tools.map((t) => h("p", { className: "small", style: "margin-top:6px" }, h("b", {}, t.name), t.quiet ? "（只读）" : "", "　", h("span", { className: "soft" }, t.description))))))];
+      p.tools.length > 0 && h("details", { className: "adv" }, h("summary", {}, "它提供的工具"), p.tools.map((t) => h("p", { className: "small", style: "margin-top:6px" }, h("b", {}, t.name), t.quiet ? "（只读）" : "", "　", h("span", { className: "soft" }, t.description)))))), ...packCards];
 }
 // —— 配置向导 ——
 const toolReady = (t) => t.installed && t.login === true;

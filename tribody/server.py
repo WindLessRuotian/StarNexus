@@ -144,7 +144,7 @@ class App:
                 "config": self.config.get(), "bodies": self.gov.view(), "setup": self.setup.view(), "update": self.updater.view(), "runs": self.engine.summaries(),
                 "models": self.store.kv_get("models") or {}, "skills": self.engine.skills.all(),
                 "browser": {"jobs": self.engine.browser.pending()},  # 等桌面窗口去网页上做的动作
-                "plugins": self.engine.plugins.view(),
+                "plugins": self.engine.plugins.view(), "packs": self.engine.packs.all(),
                 "deepseek": {"key": self.engine.deepseek.has_key(), "note": self.engine.deepseek.note,
                              "balance": self.engine.deepseek.balance, "balance_at": self.engine.deepseek.balance_at}}
 
@@ -288,6 +288,21 @@ class App:
             else:
                 raise KeyError
             return {"ok": True}
+        if path == ["packs"]:  # 技能包：装、勾选、看说明、更新、删
+            packs, name = eng.packs, str(body.get("name", "")).strip()
+            if body.get("read") is True:
+                return {"text": packs.text(name, str(body.get("skill", "")))}
+            added = ""
+            if isinstance(body.get("add"), str):
+                added = packs.add(body["add"])
+            elif body.get("delete") is True:
+                packs.remove(name)
+            elif body.get("update") is True:
+                packs.update(name)
+            elif isinstance(body.get("pick"), list):
+                packs.pick(name, [str(x) for x in body["pick"]])
+            self.store.bump()
+            return {**self.state(), "added": added}
         if path == ["plugins"]:
             name = str(body.get("name", "")).strip()
             if not name and isinstance(body.get("line"), str):

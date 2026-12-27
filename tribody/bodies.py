@@ -666,6 +666,8 @@ def make(name: str, config: dict[str, Any]) -> Body:
         own = {**own, "bin": config["bodies"]["gemini"].get("bin", "")}
     if borrowed and own.get("command") == demo_command("claude"):  # 演练模式：借来的 Claude 说的是 agy 那种话，替身也得换成说那种话的
         own = {**own, "command": demo_command("gemini")}
+    if config.get("workflow", {}).get("commands") is True:  # 输入框里那个总开关：打开以后三家动手时都能运行命令，不用一家一家去开
+        own = {**own, "allow_commands": True}
     return (AgyClaude if borrowed else CLASSES[name])(own, bool(config.get("pass_api_keys")))
 
 
