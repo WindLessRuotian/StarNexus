@@ -661,6 +661,7 @@ function head(title, extra = []) {
   return h("header", { className: "head" }, document.body.classList.contains("folded") && iconButton("sidebar", "展开侧栏", () => fold(false)), h("h1", {}, title), extra);
 }
 function chatPage() {
+  inView.disconnect(); fitQueue.clear(); // 上一段对话里还没滚到过的消息不用再等了
   dock = composer(run.id);
   // 往上翻着看的时候，输入框上方出现“回到底部”；这期间又来了新内容，就写“有新内容”
   const toEnd = h("button", { className: "to-end", id: "to-end", hidden: true, onclick: () => { const b = $("scroll"); b.scrollTo({ top: b.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); } }, icon("down", 15), h("span", {}, "回到底部"));
@@ -1418,17 +1419,21 @@ async function render() {
 }
 addEventListener("hashchange", act(render));
 // 连按两次 Esc 停止正在进行的这一轮。只按一次不算：一轮可能已经跑了十几分钟，怕误碰。
-let escAt = 0;
+// 不算数的几种：按住不放时键盘自动连发的那些（e.repeat）；刚用来关掉菜单的那一下（菜单处理完会标记 defaultPrevented）；
+// 第一下是在别的对话里按的。两次得是在同一个对话里、分开按的两下。
+let escAt = 0, escRun = "";
 addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || e.isComposing || route.page !== "chat" || !run || !live(run) || document.querySelector("dialog[open], .menu")) return;
-  if (Date.now() - escAt < 2000) { escAt = 0; const id = run.id; act(async () => { await api(`runs/${id}/cancel`, {}); toast("已停止"); })(); }
-  else { escAt = Date.now(); toast("再按一次 Esc 停止这一轮"); }
+  if (e.key !== "Escape" || e.repeat || e.defaultPrevented || e.isComposing || route.page !== "chat" || !run || !live(run) || document.querySelector("dialog[open], .menu")) return;
+  if (escRun === run.id && Date.now() - escAt < 2000) { escAt = 0; const id = run.id; act(async () => { await api(`runs/${id}/cancel`, {}); toast("已停止"); })(); }
+  else { escAt = Date.now(); escRun = run.id; toast("再按一次 Esc 停止这一轮"); }
 });
 // 窗口不在前面超过 20 秒，或者被收起来了：首页的立绘和星图先歇着（它们闲着也要占几个百分点的 CPU），回来再动。
-let restTimer = 0;
-const rest = (on) => { clearTimeout(restTimer); if (on) restTimer = setTimeout(() => (document.documentElement.dataset.idle = "1"), 20000); else delete document.documentElement.dataset.idle; };
+// rest(true)：从现在起 20 秒没动静就歇下；rest(false)：不歇。两种都先醒过来。
+// 鼠标在窗口上动也算有人在看（窗口不一定拿到了焦点）：已经歇下就醒过来，没歇下就把这 20 秒重新算，免得鼠标一直在上面却每 20 秒停一下。
+let restTimer = 0, restAt = 0;
+const rest = (on) => { clearTimeout(restTimer); restAt = Date.now(); delete document.documentElement.dataset.idle; if (on) restTimer = setTimeout(() => (document.documentElement.dataset.idle = "1"), 20000); };
 addEventListener("blur", () => rest(true)); addEventListener("focus", () => rest(false));
-addEventListener("pointermove", () => { if (document.documentElement.dataset.idle) rest(!document.hasFocus()); }, { passive: true });
+addEventListener("pointermove", () => { if (document.documentElement.dataset.idle || (!document.hasFocus() && Date.now() - restAt > 3000)) rest(!document.hasFocus()); }, { passive: true });
 document.addEventListener("visibilitychange", () => { if (document.hidden) { clearTimeout(restTimer); document.documentElement.dataset.idle = "1"; } else rest(!document.hasFocus()); });
 addEventListener("keydown", (e) => {
   if (!(e.ctrlKey || e.metaKey)) return;

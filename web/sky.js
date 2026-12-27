@@ -384,7 +384,9 @@ export function sky(canvas, { full, pick }) {
     canvas.addEventListener("wheel", (e) => { e.preventDefault(); zoom = Math.max(0.6, Math.min(1.6, zoom * (e.deltaY < 0 ? 1.07 : 0.94))); draw(last); }, { passive: false });
   }
   addEventListener("resize", () => canvas.isConnected && draw(last));
-  const paint = (next) => { data = next; draw(last); if (!timer) timer = requestAnimationFrame(loop); };
+  // 窗口闲着时只记下新数据，不画：后台有任务在跑时，这里每次状态同步都会被叫到。回来以后 loop 会用最新的数据接着画。
+  // 开了“减少动态效果”的电脑上 loop 不跑，没人替它补画，所以照常画。
+  const paint = (next) => { data = next; if (still.matches || !document.documentElement.dataset.idle) draw(last); if (!timer) timer = requestAnimationFrame(loop); };
   // aim：把星系挪到别处、缩放（只给要改的几项）；mark：圈出一家（给 null 就不圈）。
   paint.aim = (to) => { goal = { ...goal, ...to }; draw(last); if (!timer) timer = requestAnimationFrame(loop); };
   paint.mark = (id) => { marked = id; draw(last); };
