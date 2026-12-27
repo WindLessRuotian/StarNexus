@@ -35,6 +35,8 @@ INSTALL = {
     **{name: _script(SOURCES[name]) for name in ("claude", "gpt", "gemini")},
 }
 LOGIN = {"claude": ["auth", "login"], "gpt": ["login"], "gemini": ["login"]}
+LOGOUT = {"claude": ["auth", "logout"], "gpt": ["logout"], "gemini": ["logout"]}  # 都是各家命令行自带的退出登录
+LOGOUT_LIMIT = 60
 # 能安静查询登录状态的两家边等边查；agy 等它自己退出再查。
 POLLED = ("claude", "gpt")
 INSTALL_LIMIT = 900
@@ -99,6 +101,43 @@ class Setup:
             self._jobs[name] = {"phase": action, "error": "", "log": deque(maxlen=40), "proc": None, "stop": False}
         self.changed()
         threading.Thread(target=self._go, args=(name, action), daemon=True).start()
+
+    def logout(self, name: str) -> None:
+        """退出这一家命令行的登录（换账号前用）。跑的是它自带的退出命令，星枢不碰它存的凭据。很快，所以等它跑完再返回。"""
+        if name not in LOGOUT:
+            raise KeyError
+        if self.demo:
+            raise ValueError("演练模式不安装也不登录")
+        body = self._body(name)
+        cmd = body.command()
+        if not cmd:
+            raise ValueError("还没安装")
+        with self._lock:
+            if self._jobs.get(name, {}).get("phase"):
+                raise ValueError("这一项正在进行")
+            job = self._jobs[name] = {"phase": "logout", "error": "", "log": deque(maxlen=40), "proc": None, "stop": False}
+        error = ""
+        try:
+            done = subprocess.run([*cmd, *LOGOUT[name]], env=body.env(), cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=LOGOUT_LIMIT, creationflags=NO_WINDOW)
+            job["log"].extend(line.strip()[:200] for line in (done.stdout + "\n" + done.stderr).splitlines() if line.strip())
+        except subprocess.TimeoutExpired:
+            error = "退出登录的命令一直没有结束，已停下。"
+        except OSError as exc:
+            error = f"启动失败：{exc}"
+        # 换了账号，之前量到的额度、冷却、调用次数都不作数了
+        self.gov.forget(name)
+        self.detect()
+        state = body.login_state()
+        if state is True:
+            error = error or "没有退出成功，它还是登录着的。看看下面的输出。"
+        elif state is None and not error:
+            self.gov.signed_out(name)  # 有的命令行查不出“没登录”，这里是刚亲手退出的，直接记上
+        with self._lock:
+            job["phase"], job["error"] = "", error
+        self.changed()
+        if error:
+            raise ValueError(error)
 
     def cancel(self, name: str) -> None:
         with self._lock:

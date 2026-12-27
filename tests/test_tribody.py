@@ -2322,6 +2322,50 @@ class Wizard(Base):
             s.cancel("gpt")
             self.assertEqual(self.settle(s, "gpt")["error"], "已取消")
 
+    def logout(self, s, state, code="print('signed out')"):
+        with mock.patch.dict(setup.LOGOUT, {"gpt": ["-c", code]}), mock.patch.object(Codex, "command", return_value=[sys.executable]), \
+                mock.patch.object(Codex, "login_state", return_value=state):
+            s.logout("gpt")
+        return next(r for r in s.view() if r["id"] == "gpt")
+
+    def test_logout_runs_the_tools_own_command_and_forgets_the_old_account(self):
+        s = self.wizard()
+        row = self.logout(s, False)
+        self.assertEqual((row["phase"], row["error"], row["log"]), ("", "", ["signed out"]))
+        s.gov.forget.assert_called_once_with("gpt")  # 旧账号的额度、冷却、调用次数都不作数了
+        s.detect.assert_called_once()
+        s.gov.signed_out.assert_not_called()
+
+    def test_logout_marks_it_signed_out_when_the_tool_cannot_tell(self):
+        s = self.wizard()
+        self.logout(s, None)
+        s.gov.signed_out.assert_called_once_with("gpt")
+
+    def test_logout_that_did_not_work_says_so(self):
+        s = self.wizard()
+        with self.assertRaisesRegex(ValueError, "没有退出成功"):
+            self.logout(s, True, "print('nope'); raise SystemExit(1)")
+        row = next(r for r in s.view() if r["id"] == "gpt")
+        self.assertEqual((row["phase"], "没有退出成功" in row["error"], row["log"]), ("", True, ["nope"]))
+        s.gov.signed_out.assert_not_called()
+
+    def test_logout_only_for_models_and_never_in_demo(self):
+        s = self.wizard()
+        for bad in ("git", "rm"):
+            with self.assertRaises(KeyError):
+                s.logout(bad)
+        with self.assertRaisesRegex(ValueError, "演练模式"):
+            self.wizard(demo=True).logout("gpt")
+        with mock.patch.object(Codex, "command", return_value=None), self.assertRaisesRegex(ValueError, "还没安装"):
+            s.logout("gpt")
+        s.gov.forget.assert_not_called()
+
+    def test_signed_out_model_gets_no_work_until_it_is_back(self):
+        gov = self.app.gov
+        self.assertIsNone(gov.blocked("gemini"))
+        gov.signed_out("gemini")
+        self.assertEqual(gov.blocked("gemini"), ("login", "未登录"))
+
     def test_only_known_steps_and_never_in_demo(self):
         s = self.wizard()
         for bad in (("rm", "install"), ("gpt", "delete"), ("git", "login")):
@@ -2937,7 +2981,7 @@ class Router(Base):
             text = body["messages"][0]["content"]
             if "[TRIBODY:apply]" in text:
                 asked.append(text)
-                return 200, {"apply": self.say, "reason": "让写进项目" if self.say else "还在问"}
+                return 200, {"do": "apply" if self.say else "none", "reason": "让写进项目" if self.say else "还在问"}
             return 200, {"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}
 
         self.reply, self.say = reply, False
@@ -2958,12 +3002,61 @@ class Router(Base):
         self.assertIn("- bill.py", turn["result"])
         self.assertEqual([(s["role"], s["body"], s["data"]) for s in turn["steps"]], [("route", "deepseek", {"apply": True})])
         self.assertEqual([t["outcome"] for t in run["turns"] if t["changed"]], ["applied"], "记在做出改动的那一轮上，和点按钮一样")
-        self.assertIn("用户说：\n那就这样，写进去吧", asked[-1])
-        for hidden in (str(self.repo), "bill.py", "split"):
-            self.assertNotIn(hidden, asked[-1], "只给它用户的原话，文件名和内容都不给")
+        self.assertIn("用户现在说：\n那就这样，写进去吧", asked[-1])
+        self.assertIn("- 写一个平分账单的函数\n- 应用了会怎样\n", asked[-1], "带上用户自己之前说的两句，好弄明白这一句指什么")
+        for hidden in (str(self.repo), "bill.py", "split", "演练"):
+            self.assertNotIn(hidden, asked[-1], "只给它用户自己的话：文件名、文件内容、模型的回答都不给")
         self.eng.send(rid, "auto", "帮我应用")  # 已经没有待定的改动了：不问这件事，照常处理
         self.wait(rid, "idle")
         self.assertEqual(len(asked), 2)
+
+    def test_saying_discard_discards_without_any_model(self):
+        """有改动等着拍板时说一句“不要了”：DeepSeek 认出这是不要这份改动，星枢自己丢弃，三家模型一家都不叫，项目不动。"""
+        self.enable()
+        asked = []
+
+        def reply(body):
+            text = body["messages"][0]["content"]
+            if "[TRIBODY:apply]" in text:
+                asked.append(text)
+                return 200, {"do": self.say, "reason": "这份改动不要了" if self.say == "discard" else "没说不要什么"}
+            return 200, {"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}
+
+        self.reply, self.say = reply, "none"
+        rid = self.build()
+        tree = Path(self.wait(rid, "ready")["tree"])
+        calls = lambda: sum(self.app.store.calls_since(b, 0) for b in BODIES)
+        self.eng.send(rid, "auto", "不要注释")  # DeepSeek 说都不是：照常交给模型，改动还在
+        run = self.wait(rid, "ready")
+        self.assertEqual((run["turns"][-1]["mode"], [t["outcome"] for t in run["turns"] if t["changed"]], tree.is_dir()), ("solo", [None], True))
+        before, self.say = calls(), "discard"
+        self.eng.send(rid, "auto", "不要了")
+        run = self.wait(rid, "idle")
+        turn = run["turns"][-1]
+        self.assertEqual((turn["mode"], calls() - before, (self.repo / "bill.py").exists(), tree.exists()), ("apply", 0, False, False), "没叫模型，项目没动，副本清掉了")
+        self.assertIn("已经丢弃这次改动", turn["result"])
+        self.assertIn("- bill.py", turn["result"])
+        self.assertEqual([(s["role"], s["body"], s["data"]) for s in turn["steps"]], [("route", "deepseek", {"discard": True})])
+        self.assertEqual([t["outcome"] for t in run["turns"] if t["changed"]], ["discarded"], "记在做出改动的那一轮上，和点按钮一样")
+        self.assertIn("- 写一个平分账单的函数\n- 不要注释\n\n用户现在说：\n不要了", asked[-1])
+        self.assertTrue((self.eng.data / "patches" / run["turns"][0]["patch"]).is_file(), "改了什么还留着能看")
+
+    def test_without_deepseek_only_plain_words_discard(self):
+        """没配 DeepSeek：得说出丢弃，或者指明是改动不要了；光说“不要了”不算。"""
+        said = lambda text: bool(Engine._DISCARD.match(re.sub(r"[\s，,。.!！~～]", "", text)))
+        for yes in ("丢弃", "丢弃吧", "帮我丢弃", "那就丢弃吧", "把改动丢弃", "丢弃这次改动", "这个改动不要了", "改动不要了", "算了，丢掉吧", "直接扔掉"):
+            self.assertTrue(said(yes), yes)
+        for no in ("不要了", "算了", "不用了", "先别丢弃", "不要丢弃", "丢弃了还能找回来吗", "怎么丢弃", "丢弃注释", "不要注释", "应用", "好的"):
+            self.assertFalse(said(no), no)
+        rid = self.build()
+        self.wait(rid, "ready")
+        self.eng.send(rid, "auto", "不要了")  # 认不出来：照常交给模型，改动还在
+        run = self.wait(rid, "ready")
+        self.assertEqual([t["outcome"] for t in run["turns"] if t["changed"]], [None])
+        self.eng.send(rid, "auto", "@Gemini 这个改动不要了")
+        run = self.wait(rid, "idle")
+        self.assertEqual((run["turns"][-1]["mode"], (self.repo / "bill.py").exists(), self.seen), ("apply", False, []), "没有 key 就不去问 DeepSeek")
+        self.assertEqual(([t["outcome"] for t in run["turns"] if t["changed"]], run["turns"][-1]["steps"][0]["body"]), (["discarded"], ""))
 
     def test_without_deepseek_only_plain_words_apply(self):
         """没配 DeepSeek：只认很直白的几种说法，带否定和疑问的不算。"""
@@ -3136,6 +3229,22 @@ class Http(Base):
         data = res.read()
         con.close()
         return res.status, data
+
+    def test_logout_over_http(self):
+        token = {"X-TriBody-Token": self.app.token}
+        code, raw = self.call("/api/setup/gpt/logout", {}, **token)
+        self.assertEqual((code, "演练模式" in json.loads(raw)["error"]), (400, True))
+        self.assertEqual(self.call("/api/setup/git/logout", {}, **token)[0], 404)
+        with mock.patch.object(self.app, "busy", return_value=True):
+            code, raw = self.call("/api/setup/gpt/logout", {}, **token)
+        self.assertEqual((code, "等它做完再退出登录" in json.loads(raw)["error"]), (400, True))
+        with mock.patch.object(self.app.setup, "logout") as out, mock.patch.object(self.app.engine, "forget_sessions") as forget:
+            self.assertEqual(self.call("/api/setup/gemini/logout", {}, **token)[0], 200)
+        out.assert_called_once_with("gemini")
+        forget.assert_called_once_with("gemini")  # 旧账号开的会话作废
+        with mock.patch.object(self.app.setup, "logout", side_effect=ValueError("没有退出成功")), mock.patch.object(self.app.engine, "forget_sessions") as forget:
+            self.assertEqual(self.call("/api/setup/gemini/logout", {}, **token)[0], 400)
+        forget.assert_not_called()
 
     def test_skill_packs_over_http(self):
         token = {"X-TriBody-Token": self.app.token}

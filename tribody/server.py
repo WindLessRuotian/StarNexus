@@ -395,6 +395,14 @@ class App:
         if len(path) == 3 and path[0] == "setup":
             if path[2] == "cancel":
                 self.setup.cancel(path[1])
+            elif path[2] == "logout":
+                if self.busy():
+                    raise Stop("还有任务在跑，等它做完再退出登录")
+                borrowed = path[1] == "gemini" and self.config.advising  # Claude 借的也是这个账号
+                self.setup.logout(path[1])
+                # 旧账号开的会话，换了账号多半接不上：作废，下次带着对话内容重新开
+                for body_name in (path[1], *(["claude"] if borrowed else [])):
+                    self.engine.forget_sessions(body_name)
             else:
                 self.setup.start(path[1], path[2])
             return self.state()

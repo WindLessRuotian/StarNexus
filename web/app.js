@@ -582,7 +582,7 @@ function turnView(t, last, old) {
   const steps = t.steps.filter((s) => !["user", "route"].includes(s.role)), out = [h("div", { className: "user", id: "t-" + t.id },
     t.files.length > 0 && h("span", { className: "files" }, t.files.map((f) => f.image ? thumb(f.path, f.name) : h("button", { className: "chip", title: "在右侧查看", onclick: () => viewFile("file", f.path) }, icon("file", 14), h("span", {}, f.name)))), h("div", {}, t.text), h("span", { className: "under" }, h("button", { className: "undo", title: "把这条消息和它后面的内容从对话里移走，原话回到输入框", onclick: () => retract(t) }, "撤回"), kind && h("small", {}, kind)))];
   if (t.mode === "notice") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 星枢自己回的一句话：这件事现在做不了，差什么
-  if (t.mode === "apply") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 你说了一句“应用”，星枢自己办的，没有经过哪个模型
+  if (t.mode === "apply") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 你说了一句“应用”或“不要了”，星枢自己办的，没有经过哪个模型
   if (t.mode === "open") { for (const s of t.steps) if (s.role === "host") out.push(msg(s, false)); // 是主持人决定打开的话，它的理由也摆出来
     out.push(h("p", {}, t.result, "　", h("button", { onclick: () => showPage(t.open) }, "再打开一次"))); return out; }
   // 最后交给你的那句话：直答是那一个回答，会审是综合，协作开发和操作浏览器是最后一次动手的回复。
@@ -672,6 +672,7 @@ function drawLines() {
   const held = run?.status === "ready" ? run.turns.findLast((t) => t.changed?.length && !t.outcome) : null, far = held && run.turns.at(-1).id !== held.id;
   $("lines").replaceChildren(...[far && h("div", { className: "line" }, h("span", { className: "grow" }, `还有 ${held.changed.length} 个文件的改动在隔离副本里，没有应用到项目`),
       h("button", { onclick: () => { diffTurn = held.id; diffKey = ""; setPanel("diff"); } }, "查看改动"),
+      h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: "丢弃这次改动？", text: "你的项目不受影响。丢弃后仍能在这里查看改了什么。", ok: "丢弃", danger: true })) await api(`runs/${run.id}/discard`, {}); }) }, "丢弃"),
       h("button", { className: "primary", onclick: act(async () => { await api(`runs/${run.id}/apply`, {}); toast(run.shadow ? "已写入你的项目。" : "已写入你的项目，还没有提交 git。"); }) }, "应用到项目")),
     cut &&h("div", { className: "line" }, h("span", { className: "grow", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, `已撤回 ${cut.count} 轮：${cut.text}`), h("small", {}, "发下一条消息后就不能恢复了"), h("button", { onclick: restore }, "恢复")),
     others.length > 0 && h("div", { className: "line" }, h("i", { className: "mark busy" }), h("span", { className: "grow" }, `另有 ${others.length} 个对话正在进行`), h("button", { onclick: () => open(others[0].id) }, "去看看")),
@@ -1057,6 +1058,15 @@ function pluginCards() {
 }
 // —— 配置向导 ——
 const toolReady = (t) => t.installed && t.login === true;
+// 退出一家命令行的登录（换账号前用）。after：退完以后怎么重画。
+const CLI = { claude: "Claude Code", gpt: "Codex", gemini: "Antigravity（agy）" };
+const signOut = (id, after) => act(async () => {
+  const name = TOOLS[id][0];
+  if (!(await ask({ title: `退出 ${name} 的登录？`, text: `退出的是这台电脑上 ${CLI[id]} 命令行的登录，你在终端里直接用它也会变成未登录。退出后这一家暂时用不了，任务会改派给别家；再点“去登录”就能换一个账号。`, ok: "退出登录", danger: true }))) return;
+  try { S = await api(`setup/${id}/logout`, {}); toast(`${name} 已退出登录`); }
+  catch (e) { S = await api("state"); throw e; }
+  finally { after(); }
+});
 function setupPage() {
   const send = (t, action) => act(async () => { S = await api(`setup/${t.id}/${action}`, {}); setupPage(); });
   const shared = S.config.bodies.claude.via === "agy", tools = S.setup, n = tools.filter(toolReady).length, d = S.deepseek, models = tools.filter((t) => t.id !== "git");
@@ -1073,7 +1083,8 @@ function setupPage() {
     const [label, tip] = TOOLS[t.id], ok = toolReady(t), busy = t.phase, unknown = t.installed === null, title = label;
     const text = busy === "install" ? "正在安装，一般要一两分钟……" : busy === "login" ? "已打开登录窗口，请在浏览器里登录" : ok ? "已就绪" : unknown ? "正在检查……" : !t.installed ? "没有安装" : "已安装，还没登录";
     return h("section", { className: `card wiz ${t.id}${ok ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, ok ? icon("check", 16) : i + 1), h("h3", {}, title), h("span", { className: "soft small grow", role: "status" }, text),
-      busy ? h("button", { onclick: send(t, "cancel") }, "取消") : !ok && !unknown && h("button", { className: "primary", onclick: send(t, t.installed ? "login" : "install") }, !t.installed ? "安装" : "去登录")),
+      busy ? h("button", { onclick: send(t, "cancel") }, "取消") : ok ? t.id !== "git" && h("button", { className: "plain", onclick: signOut(t.id, setupPage) }, "退出登录")
+        : !unknown && h("button", { className: "primary", onclick: send(t, t.installed ? "login" : "install") }, !t.installed ? "安装" : "去登录")),
       !ok && h("p", { className: "small soft" }, tip, !t.installed && !unknown ? ` 来源：${t.source}` : ""),
       !ok && t.id === "claude" && h("p", { className: "small soft" }, "这一家不装也行：Gemini 登录后，星枢会自动借它自带的那份 Claude 额度（要付费的 Google AI Pro 才有），那时 Claude 只当顾问，由 Gemini 主持、GPT 写代码。"),
       busy === "login" && h("p", { className: "setup small" }, "浏览器没有自动打开，或者网页给了你一串验证码，就看那个黑色窗口：里面有网址，验证码也粘贴在那里。"),
@@ -1323,6 +1334,7 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
       h("div", { className: "slide-acts" },
         h("button", { onclick: act(async () => { out.textContent = "正在发一句最短的话……"; const r = await api(`bodies/${id}/test`, {}); out.textContent = r.ok ? `通了，用时 ${r.seconds} 秒：${r.text}` : `没通：${r.error}`; }) }, "试一句"),
         h("button", { onclick: act(async () => { S = await api(`bodies/${id}/wake`, {}); side(); live(); }) }, "重新检测"),
+        toolReady(S.setup.find((t) => t.id === id) || {}) && h("button", { onclick: signOut(id, () => { side(); draw(); }) }, "退出登录"),
         ["missing", "login"].includes(b.state) && h("button", { className: "primary", onclick: () => go("#/setup") }, b.state === "missing" ? "去安装" : "去登录")), out];
   }
   function draw(dir = 0) {
@@ -1420,8 +1432,9 @@ function settingsPage() {
   const sw = (on, label, change, off = false) => h("label", { className: "sw" }, h("input", { type: "checkbox", checked: on, disabled: off, onchange: (e) => change(e.target.checked) }), h("i"), h("span", {}, label));
   const folder = (label, path, ...acts) => h("div", { className: "place" }, h("span", {}, label), h("code", { title: path }, path), acts);
   const open = (which) => h("button", { onclick: act(() => api("open-folder", { which })) }, "打开");
-  page("设置", "程序本身的设置。各家模型、分工、省额这些，在面板的“配置”里。",
-    h("div", { className: "row", style: "margin:-4px 0 6px" }, h("button", { onclick: () => { confWant = "set"; go("#/usage"); } }, icon("gauge", 16), "打开配置")),
+  page("设置", "程序本身的设置。各家模型、分工、省额这些，在面板的“配置”里；安装、登录、换账号在“配置向导”里。",
+    h("div", { className: "row", style: "margin:-4px 0 6px" }, h("button", { onclick: () => { confWant = "set"; go("#/usage"); } }, icon("gauge", 16), "打开配置"),
+      h("button", { onclick: () => go("#/setup") }, icon("check", 16), "配置向导")),
     h("section", { className: "card" }, h("h3", {}, "启动与关闭"),
       sw(autostart?.on === true, "开机时自动启动", (on) => shell.autostart(on).then((a) => { autostart = a; settingsPage(); }), !autostart?.can),
       h("p", { className: "small soft" }, !inShell ? "只在桌面程序里有。" : autostart && !autostart.can ? "只有安装版能设：现在是从源码运行的。" : "开机后只在右下角的托盘里出一个图标，不弹窗口；点图标就打开。"),

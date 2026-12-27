@@ -137,11 +137,12 @@ class DeepSeek:
         with self._lock:
             self.note, self._rest_until = note, time.time() + seconds
 
-    def ask(self, prompt: str, sized: bool = False, flag: str = "") -> Answer:
+    def ask(self, prompt: str, sized: bool = False, flag: str = "", pick: tuple[str, ...] = ()) -> Answer:
         """出任何问题都返回带原因的 Answer，由调用方换回 Claude。sized：只问“简单还是复杂”，不问做什么。
-        flag：只问一件是或不是的事，回答里用这个名字填 true 或 false。"""
+        flag：只问一件是或不是的事，回答里用这个名字填 true 或 false。
+        pick：几样里选一样，回答里的 do 填其中一个；最后一个是“都不是”。"""
         start = time.monotonic()
-        shape = '{"%s": false, "reason": "只是在问"}' % flag if flag else '{"to": [], "size": "normal", "reason": "要推理"}' if sized else '{"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}'
+        shape = '{"do": "%s", "reason": "只是在问"}' % pick[-1] if pick else '{"%s": false, "reason": "只是在问"}' % flag if flag else '{"to": [], "size": "normal", "reason": "要推理"}' if sized else '{"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}'
         body = {"model": MODEL, "messages": [{"role": "user", "content": prompt + "\n\n只输出 JSON，例如：" + shape}],
                 # temperature 0：这是在做判断，不是在写东西，同一句话每次都该得到同一个结果
                 "response_format": {"type": "json_object"}, "thinking": {"type": "disabled"}, "max_tokens": 300, "temperature": 0}
@@ -153,9 +154,9 @@ class DeepSeek:
             usage = reply.get("usage") or {}
             out.tokens_in, out.tokens_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
             data = json.loads(reply["choices"][0]["message"]["content"])
-            if not isinstance(data, dict) or (not isinstance(data.get(flag), bool) if flag else data.get("size") not in ("light", "normal") if sized else data.get("action") not in ACTIONS):
+            if not isinstance(data, dict) or (data.get("do") not in pick if pick else not isinstance(data.get(flag), bool) if flag else data.get("size") not in ("light", "normal") if sized else data.get("action") not in ACTIONS):
                 raise ValueError("没有按格式回答")
-            out.data = {flag: data[flag], "reason": str(data.get("reason") or "")[:60]} if flag else {"size": data["size"], "reason": str(data.get("reason") or "")[:60],
+            out.data = {"do": data["do"], "reason": str(data.get("reason") or "")[:60]} if pick else {flag: data[flag], "reason": str(data.get("reason") or "")[:60]} if flag else {"size": data["size"], "reason": str(data.get("reason") or "")[:60],
                         "to": [x.strip().lower() for x in (data.get("to") if isinstance(data.get("to"), list) else []) if isinstance(x, str)]} if sized else {"action": data["action"], "target": str(data.get("target") or ""), "who": str(data.get("who") or "").lower(), "size": "light" if data.get("size") == "light" else "normal", "reason": str(data.get("reason") or "")[:60]}
             out.status, self.note = "ok", ""
         except urllib.error.HTTPError as exc:

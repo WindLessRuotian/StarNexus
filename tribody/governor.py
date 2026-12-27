@@ -76,6 +76,12 @@ class Governor:
             self._asked.pop(name, None)
             self._save()
 
+    def signed_out(self, name: str) -> None:
+        """用户刚亲手退出了这一家的登录：记成未登录，不再给它派活，直到重新检测出登录了，或者它干成了一次活。"""
+        with self._lock:
+            self._state[name]["login"] = False
+            self._save()
+
     def refresh(self, name: str, older_than: float) -> None:
         """后台更新一家的剩余额度。GPT 只能在用过之后从会话记录里读，这里不处理。"""
         now = time.time()

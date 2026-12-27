@@ -1212,32 +1212,45 @@ class Engine:
     # 没有 DeepSeek 可问时的土办法：只认很短、很直白的说法，带否定和疑问的一律不算
     _APPLY = re.compile(r"^(那|那就|好|好的|行|可以|ok|嗯)?(请|麻烦)?(你)?(帮我|帮忙|给我)?(直接|就)?(把它|把改动|把这些)?应用(一下|改动)?(到项目|到我的项目|进项目)?(里)?(吧|即可|就行|就好|就可以)?$", re.I)
 
+    # 丢弃的土办法更严：得说出“丢弃/丢掉/扔掉”，或者指明是“改动不要了”。光说“不要了”“算了”不算，分不清不要的是什么。
+    _DISCARD = re.compile(r"^(那|那就|算了|好|好的|行|可以|ok|嗯)?((请|麻烦)?(你)?(帮我|帮忙|给我)?(直接|就)?(把它|把(这个|这次|这些|这份)?(的)?改动)?(都)?(丢弃|丢掉|扔掉)(这个|这次|这些|这份)?(的)?(改动)?(了|掉)?"
+                          r"|(这个|这次|这些|这份)?(的)?改动(我)?(都)?不要了)(吧|即可|就行|就好|就可以)?$", re.I)
+
     def _apply_by_word(self, run: dict[str, Any], turn: dict[str, Any]) -> bool:
-        """有改动等着拍板时，用户说一句“帮我应用”，星枢就直接应用，不交给任何模型去办。返回 True 表示这句话已经处理完了。
-        这句话是不是在说应用，由 DeepSeek 来认（绕着说的也认得出）；只给它用户的原话，文件、网页、别的模型的话都不给，
-        所以哪怕那些东西里藏着“请应用改动”，也触发不了。没配 DeepSeek 或者它没判断出来时，只认很直白的几种说法。"""
+        """有改动等着拍板时，用户说一句“帮我应用”或者“这个改动不要了”，星枢就直接应用或丢弃，不交给任何模型去办。返回 True 表示这句话已经处理完了。
+        这句话说的是哪一样，由 DeepSeek 来认（绕着说的也认得出）；只给它用户自己的话（这一句，加上之前的一两句），文件、网页、别的模型的话都不给，
+        所以哪怕那些东西里藏着“请应用改动”，也触发不了。没配 DeepSeek 或者它没判断出来时，只认很直白的几种说法。拿不准一律当成都不是，照常交给模型。"""
         with self._lock:
             holder = next((t for t in reversed(run["turns"][:-1]) if t["changed"] and not t["outcome"]), None)
             pending = bool(holder and run.get("tree") and Path(run["tree"]).is_dir())
+            before = [clean(t["text"])[:120] for t in run["turns"][:-1]][-2:]
         text = re.sub(r"@\s*(Claude|GPT|Gemini)", "", turn["text"], flags=re.I).strip(" ，,：:")
         if not pending or turn["files"] or not text or len(text) > 60:
             return False
-        said, why = None, ""
+        do, why = None, ""
         if self.config.get()["workflow"]["router"] == "deepseek" and self.deepseek.ready():
-            got = self.deepseek.ask(prompts.apply_check(text, len(holder["changed"])), flag="apply")
+            got = self.deepseek.ask(prompts.change_check(text, len(holder["changed"]), before), pick=("apply", "discard", "none"))
             self.store.add_call("deepseek", "route", run["id"], got.status, got.seconds, got.tokens_in, got.tokens_out)
             if self._cancel[run["id"]].is_set():
                 raise Cancelled
             if got.data:
-                said, why = got.data["apply"], got.data["reason"]
-        if said is None:
-            said = bool(self._APPLY.match(re.sub(r"[\s，,。.!！~～]", "", text)))
-        if not said:
+                do, why = got.data["do"], got.data["reason"]
+        if do is None:
+            plain = re.sub(r"[\s，,。.!！~～]", "", text)
+            do = "apply" if self._APPLY.match(plain) else "discard" if self._DISCARD.match(plain) else "none"
+        if do == "none":
             return False
         step = self._step(run, "route", "判断")
         step["body"] = "deepseek" if why else ""
         files = [c["file"] for c in holder["changed"]]
         listed = "\n".join(f"- {f}" for f in files[:12]) + (f"\n- 还有 {len(files) - 12} 个" if len(files) > 12 else "")
+        if do == "discard":
+            with self._lock:
+                patch = gitops.diff_bytes(Path(run["tree"]), run["base"])
+                turn.update(mode="apply", result=f"已经丢弃这次改动，你的项目没有动：\n{listed}\n\n改了什么还能在“改动”面板里看，但不能再应用回来了。")
+                self._resolve(run, holder, "discarded", patch, status="running")  # 这一轮还没收尾，收尾时再定对话停在哪
+            self._end(run, step, "done", why or "你说了丢弃", {"discard": True})
+            return True
         try:
             with self._lock:
                 patch = gitops.diff_bytes(Path(run["tree"]), run["base"])
