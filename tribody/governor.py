@@ -211,5 +211,7 @@ class Governor:
                 "verified": st["login"] is True, "level": self.level(name), "busy": st["busy"], "cool_until": st["cool_until"] if st["cool_until"] > now else 0,
                 "quota": [q for q in st["quota"] if not (q.get("resets_at") and q["resets_at"] < now)],
                 "quota_at": st["quota_at"], **self.store.usage(name, now - WINDOW_5H),
+                # 查不到剩余额度的那几家（千问的命令行没有这个功能）：给界面一份星枢自己记下的已用量，今天和本月各多少 tokens
+                "meter": MEMBERS[name].meter, "used": None if MEMBERS[name].meter else self.store.spent(name, now),
             })
         return out

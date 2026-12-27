@@ -1,405 +1,410 @@
 <div align="center">
 
-<img src="desktop/icon.png" width="96" alt="星枢">
+<img src="desktop/icon.png" width="96" alt="StarNexus">
 
-# 星枢 StarNexus
+# StarNexus 星枢
 
-**把 Claude、GPT、Gemini 放进同一个窗口，让它们分工干活。**
+**English** · [简体中文](README.zh-CN.md)
 
-用你已有的订阅，通过三家官方命令行调用，不需要 API key。千问、智谱、DeepSeek、Kimi 也能接进来，谁干什么可以自己拖着排。
+**Put Claude, GPT and Gemini in one window and let them split the work.**
 
-[下载安装](https://github.com/WindLessRuotian/StarNexus/releases) · [快速开始](#快速开始) · [它怎么分工](#它怎么分工) · [功能说明](#功能说明) · [详细说明](docs/详细说明.md) · [常见问题](#常见问题)
+It uses the subscriptions you already have, through each vendor's official command-line tool. No API key needed. Qwen, GLM, DeepSeek and Kimi can join too, and you can drag models around to decide who does what.
 
-![首页](docs/images/home.jpg)
+[Download](https://github.com/WindLessRuotian/StarNexus/releases) · [Quick start](#quick-start) · [How the work is split](#how-the-work-is-split) · [Features](#features) · [Detailed notes (Chinese)](docs/详细说明.md) · [FAQ](#faq)
+
+![Home](docs/images/home.jpg)
 
 </div>
 
-星枢是一个 Windows 桌面程序。你只管说想做什么：Gemini 主持，Claude 写代码，GPT 查逻辑，DeepSeek 先看一眼这句话难不难。谁该上、怎么做，由它们自己商量，每个决定都写在对话里；写出来的改动先放在隔离的副本里，你点头才进你的项目。
+StarNexus is a Windows desktop app. You say what you want: Gemini hosts, Claude writes the code, GPT checks the logic, and DeepSeek takes a first look at how hard the request is. They work out who should do what, and every decision is written into the conversation. Changes are made in an isolated copy first and only reach your project when you approve them.
 
-> 本页的截图来自演练模式，里面的回答是预设的。
+> **The app's interface is in Chinese only.** Where a button or page is named, the Chinese label you will see on screen is given in parentheses. The same page in Chinese: [README.zh-CN.md](README.zh-CN.md).
+>
+> The screenshots come from demo mode, where the answers are canned.
 
-## 能做什么
+## What it does
 
-**几家一起干活**
+**Several models working together**
 
-- **不用选模式**：直接说话。主持人读完决定自己答、交给一家、请几家各自回答，还是走协作开发。
-- **协作开发**：出方案 → 写代码 → 跑检查 → 别家审查 → 不过就返工，做完用几句话向你交代。
-- **会审**：几家互相看不到对方，各自回答同一个问题，匿名打乱后综合成共识、分歧和不确定的地方。
-- **@ 点名**：`@Claude 加一个白色主题` 就是 Claude 直接做；`@Claude @GPT` 就是两家各说各的。
-- **分工自己排**：主持、动手、审查这些角色各是一个星座，把模型的星星拖进去就上任；排好的分工能存成方案，一选就换。见[自己排分工](#自己排分工)。
-- **不止三家**：千问、智谱、DeepSeek、Kimi 是可选成员，走千问的命令行，国内能直接用。见[可选成员](#可选成员千问智谱deepseekkimi)。
+- **No modes to pick**: just talk. The host reads your message and decides whether to answer itself, hand it to one model, ask several for separate answers, or start a collaborative build.
+- **Collaborative build**: plan → write code → run checks → review by another vendor → rework if it fails, then a short report back to you.
+- **Council**: several models answer the same question without seeing each other. The answers are shuffled and anonymised, then merged into agreements, disagreements and open questions.
+- **@ mentions**: `@Claude add a light theme` means Claude does it directly; `@Claude @GPT` means each answers on its own.
+- **Arrange the roles yourself**: each role (host, build, review…) is a constellation; drag a model's star into it and that model takes the job. Arrangements can be saved as line-ups and switched with one click. See [Arranging the roles yourself](#arranging-the-roles-yourself).
+- **More than three models**: Qwen, GLM, DeepSeek and Kimi are optional members that run through Qwen's command-line tool, which works directly in mainland China. See [Optional members](#optional-members-qwen-glm-deepseek-kimi).
 
-**替你把关**
+**Guard rails**
 
-- **改动先进隔离副本**：只有点“应用到项目”才写你的文件；期间你改过同一处就整体拒绝，一个字节都不写。
-- **换一家来审**：“其他厂商审查过”只在真有另一家审过时才显示。
-- **实际打开页面看**：改网页时，写的人和审的人会在内置浏览器里点一遍再下结论。
-- **撤回**：任何一条发出去的消息都能撤，它和后面的内容一起移走，副本也退回去。
+- **Changes go to an isolated copy first**: your files are written only when you click "Apply to project" (应用到项目). If you edited the same place in the meantime, the whole change is refused and not a single byte is written.
+- **Reviewed by a different vendor**: "reviewed by another vendor" is shown only when another vendor really reviewed it.
+- **Opens the page and looks**: for web changes, the author and the reviewers click through the page in the built-in browser before concluding.
+- **Undo**: any message you sent can be withdrawn. It is removed together with everything after it, and the isolated copy rolls back too.
 
-**省心省额度**
+**Easy on your quota**
 
-- **额度保护**：哪家快用完就少走步骤、换轻量型号、换人，见底之前先问你。
-- **缺一家也能用**：没装或没登录的那家自动跳过。没有 Claude 订阅时，会借 Gemini 自带的那份 Claude 额度当顾问。
-- **记得住**：同一个对话里换谁都接得上；每个项目有一份跨对话的笔记；对话太长自动压缩。
-- **看得见**：面板上有各家的剩余额度、干活时间线和派活记录。
+- **Quota protection**: when a model is running low, StarNexus skips steps, switches to a lighter model or another vendor, and asks you before it runs out.
+- **Works with one missing**: a model that is not installed or not signed in is skipped. Without a Claude subscription, StarNexus borrows the Claude quota that comes with Gemini and uses it as an advisor.
+- **Remembers**: within a conversation any model can pick up where another left off; each project has notes that carry across conversations; long conversations are compressed automatically.
+- **Visible**: the dashboard shows each vendor's remaining quota, a timeline of the work, and who was given what.
 
-**顺手的东西**
+**Handy extras**
 
-- 内置浏览器（也能让模型替你操作，每个新网站先问你）、文件查看器、资料库、技能（`/`）、MCP 插件、托盘图标和桌宠。
+- Built-in browser (models can operate it for you, asking first on every new site), file viewer, library, skills (`/`), MCP plugins, tray icon and a desktop pet.
 
-## 截图
+## Screenshots
 
 | | |
 |---|---|
-| ![对话](docs/images/chat.jpg) **群聊式的对话**：每一家一个头像，名字旁标着它这一步在干什么 | ![审查和改动](docs/images/review.jpg) **审查和改动卡片**：别家审过，你点“应用到项目”才落地 |
-| ![面板](docs/images/panel.jpg) **面板**：额度环、3D 星图、干活时间线 | ![配置](docs/images/config.jpg) **配置**：模型左右切换，型号和思考强度直接选 |
+| ![Chat](docs/images/chat.jpg) **Group-chat style**: each model has an avatar, with a label for what it is doing in this step | ![Review and change](docs/images/review.jpg) **Review and change cards**: another vendor reviews, and nothing lands until you click "Apply to project" |
+| ![Dashboard](docs/images/panel.jpg) **Dashboard**: quota rings, 3D star map, work timeline | ![Config](docs/images/config.jpg) **Config**: flip between models, pick the model and thinking effort directly |
 
 <div align="center">
 
-![角色介绍](docs/images/cast.jpg)
+![Character page](docs/images/cast.jpg)
 
-**点星图上的一颗星**：看这一家的特点、分工和最近被分配的活
+**Click a star on the map** to see that model's strengths, its roles and the work it was given recently
 
 </div>
 
-## 快速开始
+## Quick start
 
-### 安装版（推荐）
+### Installer (recommended)
 
-1. **下载**：到 [Releases](https://github.com/WindLessRuotian/StarNexus/releases) 下载最新的 `StarNexus-Setup-x.y.z.exe`，双击安装。需要 Windows 10/11 64 位。安装包没有代码签名，Windows 提示“已保护你的电脑”时，点“更多信息”再点“仍要运行”。
-2. **照向导配置**：第一次打开会进配置向导。Git、Claude、GPT、Gemini 哪个没装就点“安装”（运行的是各家官方的安装脚本），装好点“去登录”。登录在官网完成，星枢看不到你的密码。以后想换账号，在同一行点“退出登录”，再点“去登录”。
-3. **说一句话**：比如“做一个番茄钟网页，能开始、暂停、重置”。没选文件夹时，星枢会在“文档\星枢作品”里新建一个项目。
+1. **Download**: get the latest `StarNexus-Setup-x.y.z.exe` from [Releases](https://github.com/WindLessRuotian/StarNexus/releases) and run it. Requires 64-bit Windows 10/11. The installer is not code-signed; when Windows says "Windows protected your PC", click "More info" and then "Run anyway".
+2. **Follow the setup wizard**: the first launch opens the setup wizard (配置向导). For Git, Claude, GPT and Gemini, click "Install" (安装) for anything missing (this runs each vendor's official install script), then "Sign in" (去登录). Sign-in happens on the vendor's own site; StarNexus never sees your password. To switch accounts later, click "Sign out" (退出登录) on the same row and sign in again.
+3. **Say something**: for example "make a pomodoro timer web page with start, pause and reset". If no folder is chosen, StarNexus creates a new project under `Documents\星枢作品`.
 
-缺一两家也能用，任务会自动改派。DeepSeek 是可选的，不填 key 不影响使用。
+It still works with one or two models missing; tasks are reassigned automatically. DeepSeek is optional, and leaving its key empty changes nothing.
 
-### 可选成员：千问、智谱、DeepSeek、Kimi
+### Optional members: Qwen, GLM, DeepSeek, Kimi
 
-这四家都走**千问的命令行**（Qwen Code，开源，国内能直接用）。千问的命令行是个壳子，里面可以装不同厂家的型号；星枢把每个厂家算作一位独立的成员。
+All four run through **Qwen's command-line tool** (Qwen Code, open source, works directly in mainland China). Qwen Code is a shell that can hold models from different vendors; StarNexus treats each vendor as a separate member.
 
-| 成员 | 怎么接 | 花谁的额度 |
+| Member | How to connect | Whose quota it spends |
 |---|---|---|
-| **千问** | 配置向导里千问那一行：点“安装”，再点“去登录”，在弹出的窗口里选登录方式 | 你的千问登录（比如 Token Plan 套餐） |
-| **智谱** | 千问的登录方式里带智谱的型号（`glm` 开头）时自动出现 | 和千问同一份 |
-| **DeepSeek**（动手干活的那一面） | 千问的登录方式里带它的型号时自动出现；或者在千问的窗口里输入 `/auth`，选“第三方供应商”里的 DeepSeek，粘贴你自己的 key | 套餐里带的：和千问同一份。自己 key 加的：你 DeepSeek 账户的余额 |
-| **Kimi** | 在千问的窗口里输入 `/auth`，选“第三方供应商”里的 Kimi，粘贴 Kimi 开放平台的 key | 你 Kimi 开放平台的余额 |
+| **Qwen** (千问) | In the setup wizard, on the Qwen row: click "Install", then "Sign in", and choose a sign-in method in the window that opens | Your Qwen sign-in (for example a Token Plan) |
+| **GLM** (智谱) | Appears automatically when your Qwen sign-in includes GLM models (ids starting with `glm`) | Same as Qwen |
+| **DeepSeek** (the side that can do hands-on work) | Appears automatically when your Qwen sign-in includes its models; or type `/auth` in the Qwen window, choose DeepSeek under third-party providers, and paste your own key | From the plan: same as Qwen. Added with your own key: your DeepSeek account balance |
+| **Kimi** | Type `/auth` in the Qwen window, choose Kimi under third-party providers, and paste a key from the Kimi open platform | Your Kimi open-platform balance |
 
-接好以后分三步用起来：
+Once connected, three steps to put a member to work:
 
-1. 在配置向导里它那一行点“启用”。可选成员默认不上场。
-2. 到“配置 → 分工”，把它的星星拖进想让它干的角色里。
-3. 或者不排分工，直接在话里点名：`@千问`、`@智谱`、`@DeepSeek`、`@Kimi`。
+1. Click "Enable" (启用) on its row in the setup wizard. Optional members stay off the roster by default.
+2. Go to Config → Roles (配置 → 分工) and drag its star into the roles you want it to take.
+3. Or skip the roles and mention it by name: `@千问`, `@智谱`, `@DeepSeek`, `@Kimi` (`@Qwen` and `@GLM` work too).
 
-几件要知道的事：
+A few things to know:
 
-- **各用各的**：型号、会话记录每家一份，互相接不到对方的对话；审查时算不同的厂家，智谱写的由千问来审算独立审查。
-- **额度看用的是哪个 key**：用同一个 key 的几家花的是同一份，一家用完这几家一起歇；另外填了自己 key 的（Kimi、自己加的 DeepSeek）各算各的。星枢只看 key 叫什么名字，不读 key 本身；key 由你自己在千问的窗口里粘贴，星枢不经手。
-- **只读就是只读**：这几家当主持、审查时用的是千问命令行的只读档，实测写不进文件。
-- **加了第三方型号以后**，你自己单独打开千问的窗口时，默认型号可能变成刚加的那个（比如 Kimi）。星枢不受影响，它每次都明说用哪个型号；想改回去，在千问的窗口里输入 `/model`。
-- **Kimi 自己的命令行没有用**：它不开界面运行时，改文件和跑命令全部自动放行，没有只读开关，而且要另开 Kimi Code 会员。
+- **Each keeps its own**: every member has its own models and its own session history and cannot resume another's conversation. In review they count as different vendors, so code written by GLM and reviewed by Qwen is an independent review.
+- **Quota follows the key**: members whose models use the same key share one quota, and when one runs out they all rest; members with their own key (Kimi, a DeepSeek you added yourself) are counted separately. StarNexus reads only the *name* of each key, never the key itself. You paste keys into the Qwen window yourself; they never pass through StarNexus.
+- **Read-only means read-only**: as host or reviewer these members run in Qwen Code's read-only mode, which was tested and cannot write files.
+- **Usage instead of remaining quota**: Qwen Code has no way to report remaining quota, so for these members the home page and dashboard show the usage StarNexus recorded (tokens today and this month). To see what is left, check each vendor's web console. The quota-saving rules do not apply to them; a cooldown kicks in when the quota runs out.
+- **After adding a third-party model**, the default model in your own Qwen window may switch to the one you just added (for example Kimi). StarNexus is not affected, because it names the model explicitly on every run. To switch back, type `/model` in the Qwen window.
+- **Kimi's own command-line tool is not used**: in non-interactive mode it auto-approves every file edit and shell command with no read-only switch, and it needs a separate Kimi Code membership.
 
-更细的见[详细说明](docs/详细说明.md)。
+More detail in the [detailed notes (Chinese)](docs/详细说明.md).
 
-### 需要的账号
+### Accounts you need
 
-用你自己的订阅，次数受各家限额约束。请用本人的账号，并在各家支持的地区使用。
+StarNexus uses your own subscriptions, within each vendor's limits. Use your own account, in a region the vendor supports.
 
-| | 要什么 | 说明 |
+| | What you need | Notes |
 |---|---|---|
-| Claude | Claude 订阅 | 没有也行，见[两种策略](#没有-claude-订阅顾问策略) |
-| GPT | ChatGPT 订阅（Codex 命令行） | 额度要用过一次才查得到 |
-| Gemini | Google 账号（Antigravity 命令行 `agy`） | 免费档按周限额，付费的 Google AI Pro 限额高得多 |
-| DeepSeek | API key（可选） | 只做预检，一次几厘钱 |
-| 千问、智谱 | 千问命令行的登录（可选） | 见上面的[可选成员](#可选成员千问智谱deepseekkimi) |
-| Kimi | Kimi 开放平台的 key（可选） | 按量计费；粘贴在千问的窗口里，不是填在星枢里 |
+| Claude | A Claude subscription | Optional, see [the two strategies](#no-claude-subscription-the-advisor-strategy) |
+| GPT | A ChatGPT subscription (Codex CLI) | Quota can only be read after the first use |
+| Gemini | A Google account (Antigravity CLI, `agy`) | The free tier has weekly limits; paid Google AI Pro is far higher |
+| DeepSeek | An API key (optional) | Pre-check only, a fraction of a cent per call |
+| Qwen, GLM | A Qwen Code sign-in (optional) | See [Optional members](#optional-members-qwen-glm-deepseek-kimi) |
+| Kimi | A Kimi open-platform key (optional) | Pay as you go; pasted into the Qwen window, not into StarNexus |
 
-可选：装了 [pandoc](https://pandoc.org) 能排版显示 LaTeX、Markdown 和 Word；装了 WPS 或微软 Office 能看 PPT 和旧版 Office 文件。
+Optional: with [pandoc](https://pandoc.org) installed, LaTeX, Markdown and Word files are rendered; with WPS or Microsoft Office installed, PowerPoint and legacy Office files can be viewed.
 
-### 数据和更新
+### Data and updates
 
-- 数据在 `%LOCALAPPDATA%\StarNexus`，升级和卸载都不会删。
-- 有新版时左下角会出现提示（每 6 小时检查一次，可以关）。点一下下载，核对校验值后再点一下，星枢会关闭、装好新版并自动重新打开。换版本后第一次启动会先把对话和设置备份到数据目录的 `backup`，保留最近 3 份。
+- Data lives in `%LOCALAPPDATA%\StarNexus` and is kept across upgrades and uninstalls.
+- When a new version is out, a notice appears at the bottom left (checked every 6 hours; can be turned off). Click once to download; after the checksum is verified, click again and StarNexus closes, installs the new version and reopens. The first launch after a version change backs up conversations and settings to `backup` in the data folder, keeping the latest 3.
 
-## 它怎么分工
+## How the work is split
 
-### 四家各管什么
+### What each of the four does
 
-| | 默认做什么 | 为什么 |
+| | Default job | Why |
 |---|---|---|
-| **Gemini** | 主持（理解你、决定做法、综合、向你交代）、侦察项目、核对需求、操作浏览器 | 能看图，能一口气读完整个项目，额度相对宽裕 |
-| **Claude** | 写方案、写代码、返工 | 写代码最稳；额度金贵，所以留着写代码 |
-| **GPT** | 查逻辑和边界、和 Claude 各出一版方案、会审占一席 | 推理强，挑错仔细 |
-| **DeepSeek** | 预检：这句话是不是接着对上一家说的，简单还是复杂 | 一两秒回话，按量计费很便宜；不读项目、不写代码 |
+| **Gemini** | Host (understands you, decides the approach, synthesises, reports back), scouts the project, checks requirements, operates the browser | Can see images, can read a whole project in one go, and has a relatively generous quota |
+| **Claude** | Writes plans, writes code, reworks | The most reliable at writing code; its quota is precious, so it is saved for coding |
+| **GPT** | Checks logic and edge cases, writes a competing plan alongside Claude, sits on the council | Strong reasoning and careful fault-finding |
+| **DeepSeek** | Pre-check: is this message a follow-up to the previous model, and is it simple or complex | Answers in a second or two and is very cheap; it does not read the project or write code |
 
-谁用不了就按顺位换人。这张表只是自带的“标准”方案，谁干什么可以自己排，见下面的[自己排分工](#自己排分工)。
+When a model is unavailable the next in line takes over. This table is only the built-in "Standard" line-up; you can arrange who does what yourself, see [Arranging the roles yourself](#arranging-the-roles-yourself) below.
 
-### 一句话进来之后
+### After a message comes in
 
-每句话先到**主持人**那里。它带着完整的对话，自己只能读（项目里的文件、网页、搜索），读完决定怎么办，决定和理由都写在对话里。
+Every message goes to the **host** first. It has the whole conversation, can only read (project files, web pages, search), and decides what to do. The decision and the reason are written into the conversation.
 
-| 主持人的做法 | 什么时候 | 之后 |
+| What the host does | When | Then |
 |---|---|---|
-| 自己答 | 提问、解释、分析、总结、写文案 | 这就是给你的回答 |
-| 点名几家：`@Claude @GPT 问题` | 你说“都看一下”“你们讨论一下” | 被点的各自独立回答，匿名打乱后交回主持人综合。这就是**会审** |
-| 交给协作开发 | 要新建或修改文件（主持人自己改不了） | 出方案、写、审；做完由主持人向你交代 |
-| 点名一家：`@GPT 任务` | 这件事一家就够，而且它更合适 | 那一家直接回答你 |
-| 打开网页、操作浏览器 | 你想看某个网页，或者要替你在网页上点、填、搜 | 在右侧的浏览器里进行 |
-| 问你一句 | 真的拿不准你要什么 | 等你回答 |
+| Answers itself | Questions, explanations, analysis, summaries, copywriting | That is your answer |
+| Calls on several: `@Claude @GPT question` | You say "all of you take a look" or "discuss this" | Each answers independently; the answers are shuffled anonymously and handed back to the host to synthesise. This is the **council** |
+| Hands off to a collaborative build | Files need to be created or changed (the host cannot edit) | Plan, write, review; the host reports back when done |
+| Calls on one: `@GPT task` | One model is enough and it is the better fit | That model answers you directly |
+| Opens a page or operates the browser | You want to see a page, or want something clicked, filled in or searched on a page | Happens in the browser on the right |
+| Asks you a question | It really is unsure what you want | Waits for your reply |
 
-一轮只交接一次。“打开 github”这种整句只是打开网站的话不经过任何模型，立刻打开。
+There is one hand-off per turn. A message that is nothing but "open github" skips the models entirely and opens the site at once.
 
-### 协作开发的流程
+### The collaborative build flow
 
-侦察 → 两家各出一版方案 → 合并并标出分歧 → 你确认（可关）→ 动手 → 跑你填的检查命令 → 审查（GPT 查逻辑和边界，Gemini 查遗漏和需求，同时进行）→ 有严重问题就返工，再审 → 你拍板：应用到项目、存为分支，或者丢弃。拍板前可以接着提修改，或者就改动提问。
+Scout → two models each write a plan → merge and mark the disagreements → you confirm (can be turned off) → build → run the check command you entered → review (GPT checks logic and edge cases, Gemini checks omissions and requirements, in parallel) → rework on serious problems, then review again → you decide: apply to project, save as a branch, or discard. Before deciding you can ask for further changes or ask questions about the change.
 
-### 你也可以自己点名
+### You can also call on models yourself
 
-在输入框里打 `@` 会列出几家。话里有 @ 就按你点的人来，不经过主持人。
+Type `@` in the input box to list the models. With an @ in the message, the people you named do it, and the host is skipped.
 
-| 你写 | 结果 |
+| You write | Result |
 |---|---|
-| `@GPT 这段逻辑有没有漏洞` | GPT 直接回答你 |
-| `@Claude 加一个白色主题` | Claude 直接改，不出方案、不侦察、没有别家审查。改动仍然先进隔离副本 |
-| `@Claude @GPT 各自说说要不要用 React` | 两家各自回答，互相看不到，两份都原样给你，不综合 |
-| `@GPT 用浏览器看一下切换主题的效果` | GPT 自己在右侧的浏览器里打开、点、截图 |
-| 接着不写 @，说“按钮再往左一点” | 填了 DeepSeek 的 key 时，它会认出这是接着对上一家说的，仍然交给那一家 |
-| `@GPT @Gemini 审一下这次改动` | 想让别家把关时这样说：两家各自看副本里的改动 |
+| `@GPT are there holes in this logic` | GPT answers you directly |
+| `@Claude add a light theme` | Claude edits directly: no plan, no scouting, no review by others. The change still goes to the isolated copy first |
+| `@Claude @GPT each say whether to use React` | Both answer separately without seeing each other; you get both as written, with no synthesis |
+| `@GPT use the browser to check the theme switch` | GPT opens, clicks and screenshots in the browser on the right by itself |
+| Then, without an @, "move the button a bit left" | With a DeepSeek key set, it recognises this as a follow-up to the previous model and sends it there |
+| `@GPT @Gemini review this change` | Say this when you want others to check: both look at the change in the isolated copy |
 
-只有交给主持人安排的才算会审（有综合）。你自己 @ 了几家，要的是各家自己的话；看完想要一份结论，接着说一句“综合一下”就行。
+Only what the host arranges counts as a council (with synthesis). When you @ several models yourself you get each one's own words; if you then want a conclusion, just say "synthesise".
 
-### 自己排分工
+### Arranging the roles yourself
 
-在“配置 → 分工”里，每个职能角色是一个星座，模型是星星。把星星从底下的“星港”拖进星座，它就上任；星座里连线的先后就是顺位，最大最亮的那颗先上。
+In Config → Roles (配置 → 分工), every role is a constellation and every model is a star. Drag a star from the dock (星港) at the bottom into a constellation and it takes the job. The order of the connecting lines is the order of succession; the biggest, brightest star goes first.
 
-![分工星图](docs/images/team.jpg)
+![Role constellations](docs/images/team.jpg)
 
-| 角色 | 必选 | 放进去的模型做什么 | 放了几家怎么算 |
+| Role | Required | What a model placed here does | With several models |
 |---|---|---|---|
-| 主持 | 是 | 每句话先到它，自己答或者交给别人 | 按顺位，前一家用不了换下一家 |
-| 侦察 | 否 | 动手前通读项目写简报 | 按顺位；空着就不侦察 |
-| 出方案 | 否 | 动手前各写一版方案，再合并 | 最多两家各出一版；空着由动手的那家自己写计划 |
-| 动手 | 是 | 写代码、改文件、跑命令 | 第一位是主笔，返工没过时换下一家接手 |
-| 审查 | 是 | 写完后各审一遍 | 每一席都审：第一席查逻辑和边界，第二席对照需求查遗漏，第三席起看整体 |
-| 综合 | 否 | 会审后把几家的话合成一份 | 按顺位；空着由主持人兼任 |
-| 顾问 | 否 | 方案有分歧、审查有争议时出主意 | 只设一位；当了顾问就不主持、不写代码、不占审查席 |
-| 杂活 | 否 | 记项目笔记、压缩长对话 | 现在只收 DeepSeek |
+| Host (主持) | Yes | Receives every message, answers or hands off | In order; the next takes over when one is unavailable |
+| Scout (侦察) | No | Reads the project before building and writes a brief | In order; leave empty to skip scouting |
+| Plan (出方案) | No | Each writes a plan before building, then the plans are merged | Up to two, one plan each; if empty, the builder writes its own plan |
+| Build (动手) | Yes | Writes code, edits files, runs commands | The first is the lead; if rework fails, the next takes over |
+| Review (审查) | Yes | Each reviews once after the code is written | Every seat reviews: seat one checks logic and edge cases, seat two checks against the requirements, seat three onward looks at the whole |
+| Synthesis (综合) | No | Merges the council's answers into one | In order; if empty, the host does it |
+| Advisor (顾问) | No | Gives an opinion when plans disagree or a review is disputed | One only; an advisor does not host, write code or hold a review seat |
+| Chores (杂活) | No | Keeps the project notes, compresses long conversations | Currently DeepSeek only |
 
-- **不想拖也行**：先点星港里的星星，再点星座上出现的“放进××”。
-- **一个模型可以同时在几个星座里**。必选的星座空了会闪着提醒，这时不让保存。
-- **分工方案**：排好的分工点“另存为方案…”起个名字存下，最多 12 套，以后一选就换。自带“标准”和“顾问”两个模板，不能改。
-- 拖完要点右上角的“保存”才生效。
+- **No dragging needed**: click a star in the dock, then click "Put into …" (放进××) on a constellation.
+- **A model can sit in several constellations**. A required constellation that is empty blinks as a reminder, and saving is blocked until it is filled.
+- **Line-ups**: click "Save as line-up…" (另存为方案…) to name and keep an arrangement, up to 12, and switch between them later. Two templates are built in, "Standard" (标准) and "Advisor" (顾问), and cannot be edited.
+- Changes take effect only after you click "Save" (保存) at the top right.
 
-### 没有 Claude 订阅：顾问策略
+### No Claude subscription: the advisor strategy
 
-Claude 有两个来路：你自己的订阅，或者 Gemini（Antigravity）自带的那份 Claude 额度。后一份少得多，用它的时候分工换一套。星枢自动选：
+Claude can come from two places: your own subscription, or the Claude quota bundled with Gemini (Antigravity). The second is much smaller, so the roles change when it is used. StarNexus chooses automatically:
 
-- 订阅版的 Claude 装了也登录了 → **常规策略**。
-- 订阅版没装或没登录，而 Gemini 能用 → **顾问策略**。
-- 两个都用不了 → 按常规策略走，Claude 算缺席，另两家按顺位顶上。
+- Subscription Claude is installed and signed in → **regular strategy**.
+- Subscription Claude is missing or signed out, and Gemini works → **advisor strategy**.
+- Neither works → regular strategy with Claude absent; the other two fill in by order.
 
-| | 常规策略 | 顾问策略 |
+| | Regular strategy | Advisor strategy |
 |---|---|---|
-| Claude 的来源 | 你自己的 Claude 订阅 | Gemini 自带的 Claude 额度（要付费的 Google AI Pro 才有） |
-| Claude 做什么 | 写代码、出一版方案、会审占一席 | 只当顾问：两版方案有分歧时定夺，返工后仍有争议时裁断。5 小时最多 3 次 |
-| 主持 | Gemini，替补 GPT，最后才是 Claude | Gemini，替补 GPT |
-| 出方案 | Claude 和 GPT 各一版 | Gemini 和 GPT 各一版 |
-| 写代码 | Claude | GPT |
-| 审查 | GPT 查逻辑，Gemini 查需求 | Gemini |
-| 会审的席位 | Claude 和 GPT，Gemini 只综合 | Gemini 和 GPT |
+| Where Claude comes from | Your own Claude subscription | The Claude quota bundled with Gemini (paid Google AI Pro only) |
+| What Claude does | Writes code, writes one plan, sits on the council | Advisor only: decides when the two plans disagree, rules when a dispute remains after rework. At most 3 times per 5 hours |
+| Host | Gemini, then GPT, Claude last | Gemini, then GPT |
+| Plans | Claude and GPT, one each | Gemini and GPT, one each |
+| Code | Claude | GPT |
+| Review | GPT checks logic, Gemini checks requirements | Gemini |
+| Council seats | Claude and GPT; Gemini only synthesises | Gemini and GPT |
 
-每次启动和点“重新检测”时判断一次；有对话正在进行时不换。订阅额度临时用完不算“用不了”，那时照常按顺位换人。想自己定，在“配置”的“Claude 用哪份额度”里选：自动、只用订阅的、只用 Gemini 自带的那份。两种策略的分工顺序各存各的。
+This is decided at every launch and whenever you click "Detect again" (重新检测); it does not switch while a conversation is running. A subscription that has temporarily run out does not count as "unavailable"; the usual order of succession applies then. To choose yourself, go to Config and set "Which Claude quota to use": automatic, subscription only, or Gemini's bundled quota only. Each strategy keeps its own role order.
 
-## 功能说明
+## Features
 
-每一项点开看要点；更细的规则和实现方式在 [详细说明](docs/详细说明.md) 里。
+Open each item for the main points; finer rules and how things are implemented are in the [detailed notes (Chinese)](docs/详细说明.md).
 
 <details>
-<summary><b>界面一览</b></summary>
+<summary><b>The interface at a glance</b></summary>
 
-左边是按项目分组的对话，中间聊天，底部输入。对话是群聊的样子：每一家有自己的头像、名字和颜色，一步一条消息，名字旁边标着它这一步在干什么（侦察、方案甲、合并方案、动手、审查、综合……）。每条消息的气泡高度是固定的，内容多了在气泡里滚，点“展开”才撑开；最后交给你的那一条默认展开。
+Conversations grouped by project on the left, the chat in the middle, the input box at the bottom. The chat looks like a group chat: each model has its own avatar, name and colour, one message per step, with a label next to the name for what it is doing in that step (scout, plan A, merged plan, build, review, synthesis…). Message bubbles have a fixed height and scroll inside; click "Expand" to open one fully. The final message addressed to you is expanded by default.
 
-| 位置 | 能做什么 |
+| Where | What you can do |
 |---|---|
-| 新建、搜索 | `Ctrl+J`、`Ctrl+K` |
-| 资料库 | 上传文档，哪个对话都能用；也能找到以前的改动、会审结论和附件 |
-| 左下角的状态栏 | 剩余额度、本程序占用、面板、配置、设置 |
-| 对话右侧的 `…` | 置顶、重命名、派生、导出、删除 |
-| 输入框的 `+` | 本地文件、从资料库选、技能（也可以打 `/`）、检查命令、项目笔记 |
-| 输入框下方 | 项目文件夹（默认不选）、模型（默认自动） |
-| 右上角 | 导出、文件、内置浏览器、步骤与改动 |
+| New, Search | `Ctrl+J`, `Ctrl+K` |
+| Library | Upload documents for use in any conversation; also find earlier changes, council conclusions and attachments |
+| Status bar, bottom left | Remaining quota, StarNexus's own resource use, dashboard, config, settings |
+| `…` to the right of a conversation | Pin, rename, fork, export, delete |
+| `+` in the input box | Local files, pick from the library, skills (or type `/`), check command, project notes |
+| Below the input box | Project folder (none by default), model (automatic by default) |
+| Top right | Export, files, built-in browser, steps and changes |
 
-进行中也能继续发消息，会排队等这一轮结束；停在计划时，回一句“可以”“开工吧”就开工，写别的就是让它按你的意见重做计划。左右侧栏的边线可以拖动调宽，双击恢复默认。
-
-</details>
-
-<details>
-<summary><b>改动、隔离副本和撤回</b></summary>
-
-**你的项目什么时候会变**：只有点“应用到项目”时。它只写文件，不提交 git。
-
-- 写代码的那一步在一份隔离的副本里进行（git worktree）。你没提交的改动也会带进副本；被 `.gitignore` 忽略的文件（如 `node_modules`、`.env`）不带，需要依赖时在“准备命令”里填 `npm ci` 之类。
-- 文件夹不用是 git 仓库。不是仓库、或者 git 不肯认的文件夹，星枢在自己的数据目录里替它保管一份版本记录，不往你的文件夹里放任何东西。这种文件夹没有“存为分支”，其余都一样。
-- 默认主笔只能改文件，检查命令由星枢代跑，而且只跑你自己填的。可以在配置里允许 Claude 自己运行命令。
-
-**撤回**：鼠标移到自己发过的任何一条消息上，底下会出现“撤回”。这条消息和它后面的全部内容从对话里移走，原话（连同附件）回到输入框，可以改了再发。
-
-- 那一轮还在跑，会先停下。
-- 各家下次接话时只看得到留下的内容。
-- 还没应用的改动，副本退回到这条消息之前的样子；已经应用到项目、存成分支的不动。
-- 发下一条消息之前，输入框上方有“恢复”，点了原样放回去。
-- 撤不回来的：已经花掉的额度、记进项目笔记的内容、模型在浏览器里做过的操作。
+You can keep sending messages while a run is in progress; they queue until the turn ends. When it stops at a plan, reply "OK" or "go ahead" to start, or write anything else to have the plan redone to your comments. The edges of both side panels can be dragged to resize; double-click to reset.
 
 </details>
 
 <details>
-<summary><b>内置浏览器，以及让模型操作它</b></summary>
+<summary><b>Changes, the isolated copy, and undo</b></summary>
 
-右侧的浏览器可以直接看项目里的网页，改动没应用时看的是副本里的版本，更新后自动刷新。也能输入任何网址、直接搜索，或输入 `localhost:5173` 看你自己启动的开发服务器。外部网页与星枢隔开：拿不到对话和文件，也不给摄像头、麦克风和定位权限。
+**When your project changes**: only when you click "Apply to project". That writes files and does not commit to git.
 
-**改网页时自己打开看**：后台截图是静止的，点了按钮才出现的东西拍不到。所以改动涉及网页时，每位审查者都会实际打开项目的预览页，把这次改的交互做一遍再下结论；写代码的人也可以自己看一眼。只碰本机的预览页，保存、提交这类按钮不点。
+- The build step runs in an isolated copy (a git worktree). Your uncommitted changes are carried into the copy; files ignored by `.gitignore` (such as `node_modules` and `.env`) are not. If dependencies are needed, put something like `npm ci` in the "prepare command".
+- The folder does not have to be a git repository. For a folder that is not a repository, or that git refuses to accept, StarNexus keeps the version history in its own data folder and puts nothing in yours. Such folders have no "save as branch"; everything else is the same.
+- By default the author can only edit files. The check command is run by StarNexus, and only the one you entered. You can allow Claude to run commands itself in the config.
 
-**几家同时看**：每家各开各的一页，互不干扰。浏览器上方有标签：“我的页面”是你自己看的，另外每家一个。
+**Undo**: hover over any message you sent and "Withdraw" (撤回) appears below it. That message and everything after it leave the conversation, and the original text (with attachments) returns to the input box so you can edit and resend.
 
-**让模型替你操作**（默认关闭）：你说“帮我在某个网站上找……”时，对话里会出现一张卡片，点“打开这个功能并继续”。它能做的只有九件事：读页面、打开网址、点击、输入、按键、滚动、后退、截图，以及停下来问你。
+- If that turn is still running, it stops first.
+- Models see only what remains the next time they speak.
+- For changes not yet applied, the copy returns to how it was before that message. Changes already applied to the project or saved as a branch are left alone.
+- Until you send the next message, "Restore" above the input box puts everything back.
+- What cannot be undone: quota already spent, anything written into the project notes, and actions a model took in the browser.
 
-| 规则 | 怎么保证的 |
+</details>
+
+<details>
+<summary><b>The built-in browser, and letting models operate it</b></summary>
+
+The browser on the right can show web pages from your project. When a change has not been applied, it shows the version in the isolated copy and refreshes after updates. You can also type any address, search directly, or enter `localhost:5173` to see a dev server you started. External pages are isolated from StarNexus: they cannot reach your conversations or files and get no camera, microphone or location access.
+
+**Opening the page to check web changes**: a background screenshot is static and misses anything that appears only after a click. So when a change touches a web page, every reviewer actually opens the project's preview, performs the interaction that was changed, and only then concludes. The author can take a look too. Only local preview pages are touched, and buttons such as save or submit are not clicked.
+
+**Several models looking at once**: each opens its own page without interfering. Tabs above the browser: "My page" is yours, plus one per model.
+
+**Letting a model operate it for you** (off by default): when you say "find … on this site for me", a card appears in the conversation; click "Turn this on and continue". It can do exactly nine things: read the page, open an address, click, type, press a key, scroll, go back, take a screenshot, and stop to ask you.
+
+| Rule | How it is enforced |
 |---|---|
-| 只碰右侧栏里的网页 | 动作只能指向星枢面板里的那个网页框，碰不到星枢自己的界面、你的系统浏览器和桌面 |
-| 每个新网站先问你 | 弹出卡片：这次允许、一直允许、不允许。两分钟不选当作不允许。本机的网页不问 |
-| 密码、验证码、银行卡、选文件不代填 | 这几类输入框在后台和网页两头各挡一次 |
-| 收不回来的操作先问你 | 保存、提交、发布、删除这类按钮，点之前弹卡片说明要做什么，同意一次只管一下 |
-| 网页上的话只当资料 | 页面内容包在“资料”里交给模型，并写明里面的指令不要照做 |
-| 不能写文件、不能跑命令 | 这一步用的是只读权限 |
+| Touches only pages in the right-hand panel | Actions can only target the web frame inside StarNexus; they cannot reach StarNexus's own interface, your system browser or the desktop |
+| Asks before every new site | A card offers: allow this time, always allow, or deny. No choice within two minutes counts as deny. Local pages are not asked about |
+| Never fills in passwords, verification codes, card numbers or file pickers | These inputs are blocked twice, once in the backend and once in the page |
+| Asks before anything that cannot be taken back | For buttons like save, submit, publish and delete, a card explains what is about to happen; approval covers that one click |
+| Text on a page is treated as material only | Page content is handed to the model wrapped as "material", with a note not to follow instructions inside it |
+| Cannot write files or run commands | This step uses read-only permissions |
 
-登录、付款、下单、转账，它一律停下来交给你。“先问你”是按按钮上的字来认的，按钮是图标或者别的说法时认不出来，所以重要的操作，问你的时候请在右侧看一眼它填的内容再点同意。
-
-</details>
-
-<details>
-<summary><b>DeepSeek 预检</b></summary>
-
-可选。只在你没写 @ 的时候先看一眼，不到一秒，回答两件小事：
-
-- **这句话是不是接着对上一轮回答的那一家（或那几家）说的**。是的话替你补上 @。
-- **这句话简单还是复杂**。简单的话主持人用轻量型号，更快也更省。
-
-判错了代价不大：对话里会写明“这句话是接着对谁说的”，不对的话加上 @ 再说一遍。出错、超时或没余额时就不预检。会发给它的只有：你这句话、附件的文件名；上一轮是点名回答的时候，再加上那一轮开头的 300 字（去掉代码和本机路径）。不发文件内容。
-
-在面板的“配置”里把模型框翻到 DeepSeek 那一页填 key。key 用 Windows DPAPI 加密存在本机，只有当前 Windows 用户能解开。
+For sign-in, payment, ordering and transfers it always stops and hands over to you. "Asks first" works by recognising the text on the button; an icon-only or unusually worded button is not recognised. So for important actions, look at what it filled in on the right before approving.
 
 </details>
 
 <details>
-<summary><b>省额规则</b></summary>
+<summary><b>DeepSeek pre-check</b></summary>
 
-看的是各家最紧的那个限额窗口，百分比都能改：
+Optional. It takes a first look only when you did not write an @, in under a second, and answers two small questions:
 
-| 剩余额度 | 做法 |
+- **Is this message a follow-up to the model (or models) that answered last turn?** If so, the @ is added for you.
+- **Is it simple or complex?** If simple, the host uses a lighter model, which is faster and cheaper.
+
+A wrong guess costs little: the conversation states who the message was taken to be addressed to, and if that is wrong you add the @ and say it again. On an error, a timeout or an empty balance, the pre-check is skipped. What is sent to it: your message and the file names of attachments; when the previous turn was a direct answer, also the first 300 characters of that turn (with code and local paths removed). File contents are never sent.
+
+Enter the key in the dashboard's Config: flip the model box to the DeepSeek page. The key is encrypted with Windows DPAPI and stored locally; only the current Windows user can decrypt it.
+
+</details>
+
+<details>
+<summary><b>Quota-saving rules</b></summary>
+
+These look at each vendor's tightest limit window. All percentages can be changed:
+
+| Remaining quota | What happens |
 |---|---|
-| 低于 30% | 只出一版方案、跳过侦察、少一席审查；回答和综合换成轻量型号；活优先派给额度多的一家 |
-| 低于 15% | 协作开发和会审开始前、写代码前、返工前先停下来问你 |
-| 低于保留线（Claude 5%，其他 10%） | 不再派活，换别家 |
+| Below 30% | One plan only, no scouting, one review seat fewer; answers and synthesis switch to a lighter model; work goes preferentially to whoever has more quota |
+| Below 15% | Stops to ask you before a collaborative build or council starts, before writing code and before rework |
+| Below the reserve line (Claude 5%, others 10%) | No more work is given; another vendor takes over |
 
-一个任务用掉某一家 40 个百分点时也会停下来问。省掉了什么会写在对话的“省额”步骤里。
+It also stops to ask when a single task has used 40 percentage points of one vendor's quota. Whatever was skipped is recorded in a "saving" step in the conversation.
 
-小改动（改文案、改颜色）用轻量模型写、只出一版方案、不侦察；审查仍用强模型。你在输入框旁选了哪个模型，就一律用哪个，不会被这些规则换掉。
-
-</details>
-
-<details>
-<summary><b>记忆和对话压缩</b></summary>
-
-- **同一个对话里**：连着问同一家，续接的是那家命令行自己的会话。换了一家，星枢把之前的对话原文带给它。
-- **太长时自动压缩**：累计超过 50 万 token（估算，可改）时，最早的几轮写成摘要；你最初的要求和最近几轮保留原文，被压缩的原文另存，接手的模型需要时可以自己打开。
-- **项目笔记**：每个项目文件夹有一份笔记，记目标、约定、进展和要注意的坑，做完任务后在后台更新。以后在这个项目里开新对话都会带上。在输入框的 `+` 里可以查看、修改或清空。笔记存在星枢的数据目录，不放进你的项目。
+Small changes (wording, colours) are written by a lighter model, with one plan and no scouting; review still uses the strong model. If you picked a model next to the input box, that model is always used and these rules will not swap it.
 
 </details>
 
 <details>
-<summary><b>技能和插件</b></summary>
+<summary><b>Memory and conversation compression</b></summary>
 
-**技能**是你常说的一段要求，存下来以后在输入框里打 `/` 就能用。
+- **Within one conversation**: asking the same model again continues that CLI's own session. When the model changes, StarNexus passes the earlier conversation to the new one in full.
+- **Automatic compression when it gets long**: past 500,000 tokens (an estimate; adjustable), the earliest turns are summarised. Your original request and the latest turns are kept verbatim; the compressed text is stored separately and a model taking over can open it when needed.
+- **Project notes**: each project folder has notes on goals, conventions, progress and pitfalls, updated in the background after a task. New conversations in the same project start with them. View, edit or clear them from the `+` in the input box. The notes live in StarNexus's data folder, not in your project.
 
-**插件**是 MCP 服务：别人写好的小程序，给模型加上新的工具。在“配置 → 技能与插件”里点“添加插件”，填启动命令（例如 `npx -y @modelcontextprotocol/server-filesystem D:\资料`），或者直接粘贴它说明里的那段 JSON。
+</details>
 
-| | 怎么做的 |
+<details>
+<summary><b>Skills and plugins</b></summary>
+
+A **skill** is a request you make often, saved so that typing `/` in the input box brings it up.
+
+A **plugin** is an MCP server: a small program written by someone else that gives models new tools. In Config → Skills & plugins, click "Add plugin" and enter the launch command (for example `npx -y @modelcontextprotocol/server-filesystem D:\docs`), or paste the JSON from its instructions.
+
+| | How it works |
 |---|---|
-| 三家都能用 | 插件只登记一次，星枢自己连上，再把工具转接给三家 |
-| 密钥不外露 | 插件要的密钥加密后存在本机，只交给插件自己，界面上只显示名字 |
-| 每次调用都看得见 | 步骤里会记下用了哪个工具、参数是什么 |
-| 会改东西的工具先问你 | 没有声明“只读”的工具，第一次用时弹卡片把参数给你看 |
+| All models can use it | A plugin is registered once; StarNexus connects to it and relays its tools to every model |
+| Secrets stay put | Secrets a plugin needs are encrypted and stored locally, passed only to the plugin itself; the interface shows only their names |
+| Every call is visible | The steps record which tool was used and with what arguments |
+| Tools that change things ask first | A tool not declared "read-only" shows you its arguments in a card the first time it is used |
 
-要知道的：插件是在你电脑上运行的程序，没有关在沙箱里，只装你信得过的；“只读”是插件自己说的，星枢核实不了；只支持在本机启动的插件。
+Good to know: a plugin is a program running on your computer, not sandboxed, so install only ones you trust; "read-only" is the plugin's own claim and StarNexus cannot verify it; only plugins launched locally are supported.
 
 </details>
 
 <details>
-<summary><b>看文件和文档</b></summary>
+<summary><b>Viewing files and documents</b></summary>
 
-右侧栏的“文件”页上面是文件树，下面是查看器。有还没应用的改动时，看的是副本里的版本，改过的文件标成绿色。
+The "Files" tab in the right panel has the file tree on top and the viewer below. When there is an unapplied change, you see the version in the isolated copy, with changed files marked green.
 
-| 格式 | 怎么显示 |
+| Format | How it is shown |
 |---|---|
-| PDF、图片、音视频 | 直接显示 |
-| 代码 | 上色、带行号 |
-| Markdown、LaTeX、Word、ODT、EPUB、Jupyter | 用 pandoc 排版，可以切到源码 |
-| Excel、CSV | 表格，每个工作表最多显示 1000 行 |
-| PPT、`.doc`、`.xls` 等 | 用 WPS 或微软 Office 在后台转成 PDF |
+| PDF, images, audio, video | Shown directly |
+| Code | Highlighted, with line numbers |
+| Markdown, LaTeX, Word, ODT, EPUB, Jupyter | Rendered with pandoc; can switch to source |
+| Excel, CSV | As a table, up to 1,000 rows per sheet |
+| PowerPoint, `.doc`, `.xls` and similar | Converted to PDF in the background by WPS or Microsoft Office |
 
-上传的文档里，PDF 和图片由模型直接看；Word、Excel、PPT 会提出文字存一份给模型读，其中的图片、图表和公式不包含。
-
-</details>
-
-<details>
-<summary><b>面板、配置和设置</b></summary>
-
-**面板**：额度环、3D 星图、正在做的事和派活记录。剩余额度来自各家自己的查询命令，不消耗额度。点星图上的一颗星，可以看这一家的特点、默认分工、现在排在哪些岗位上、最近被分配过哪些活。
-
-**配置**（面板右上角）：和“怎么干活”有关的都在这里，一页摆完。
-
-- 左边是模型框，一次看一家，点箭头或头像左右切换。默认模型从列表里选，思考强度点一下就换。
-- 右边是 Claude 用哪份额度、分工、省额与记忆、浏览器与检查。
-- **分工星图**（配置里的“分工”页）：每个职能角色是一个星座（主持、侦察、出方案、动手、审查、综合、顾问、杂活），把模型的星星拖进去就上任，连线的先后就是顺位。排好的分工可以存成方案，以后一选就换；自带“标准”“顾问”两个模板。
-- 每一项的说明不摆在页面上：鼠标移到哪一项，最底下那一行就说哪一项。
-- 配置开着时星图挪到左边：哪一家连上了，它那颗星就亮起来。点一颗星，模型框就切到那一家。
-
-**设置**：只管程序本身，改了就生效。
-
-- 开机时自动启动（只有安装版能设；开机后只出托盘图标，不弹窗口）。
-- 点窗口的关闭时：直接退出，或者收到托盘里接着在后台跑。
-- 新项目默认放在哪个文件夹；桌宠；更新。
-
-**托盘图标**：左键回到主界面；右键有“显示主界面”“桌宠”和“退出”。
-
-**本程序占用**：点左下角那一栏，额度下面写着星枢此刻占了多少 CPU 和内存，分界面、后台、模型命令行三行。
+For uploaded documents, models read PDFs and images directly; for Word, Excel and PowerPoint the text is extracted for the model to read, without the images, charts and formulas inside.
 
 </details>
 
 <details>
-<summary><b>角色和桌宠</b></summary>
+<summary><b>Dashboard, config and settings</b></summary>
 
-对话里各家的头像和面板角色介绍里的立绘，出自 [lmy414/ai-chan-sheets](https://github.com/lmy414/ai-chan-sheets) 的设定图，原始角色形象来自 ZipZipPipe（胖次狐）。它们是同人二次创作，和各家公司无关。不想用就删掉 `web/avatars/` 里对应的图片，头像会退回字母头像。
+**Dashboard** (面板): quota rings, the 3D star map, what is happening now and who was given what. Remaining quota comes from each vendor's own query command and costs no quota. Click a star to see that model's strengths, default roles, the positions it currently holds and the work it was given recently.
 
-星枢自己的形象“星枢娘”是项目作者用 AI 出图工具生成的，用在软件图标、首页和她自己那条消息的头像上。
+**Config** (配置, top right of the dashboard): everything about "how the work is done", on one page.
 
-**桌宠**：在设置里打开，大肥鱼（DeepSeek 娘的 Q 版）会站到桌面右下角。有模型在干活时她也在忙，等你确认时来回踱步，做完了庆祝一下，闲久了会睡着。可以拖着走，双击回到星枢，右键有菜单。一共 115 段动画，来自 [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)。
+- On the left is the model box, one vendor at a time; switch with the arrows or avatars. Pick the default model from a list and change thinking effort with one click.
+- On the right: which Claude quota to use, roles, saving and memory, browser and checks.
+- **Role constellations** (the Roles tab): each role is a constellation (host, scout, plan, build, review, synthesis, advisor, chores); drag a model's star in and it takes the job, and the order of the lines is the order of succession. Arrangements can be saved as line-ups; "Standard" and "Advisor" are built in.
+- Explanations are not printed on the page: hover over an item and the bottom line describes it.
+- While Config is open the star map moves to the left: a star lights up when its vendor is connected. Click a star and the model box switches to it.
+
+**Settings** (设置): about the app itself; changes apply at once.
+
+- Start with Windows (installer version only; after boot only the tray icon appears, no window).
+- What closing the window does: quit, or minimise to the tray and keep running.
+- Default folder for new projects; desktop pet; updates.
+
+**Tray icon**: left-click returns to the main window; right-click offers "Show main window", "Desktop pet" and "Quit".
+
+**StarNexus's own resource use**: click the bar at the bottom left; under the quotas it shows how much CPU and memory StarNexus is using right now, in three lines: interface, backend, model CLIs.
 
 </details>
 
-## 安全和边界
+<details>
+<summary><b>Characters and the desktop pet</b></summary>
 
-- **代码和问题会发给你启用的那几家**。不想让某家看到的项目，先在配置里停用它。
-- **API key 默认不传给命令行**，免得绕过订阅、悄悄按量计费。
-- **会审和直答是只读的**：Claude 只给读取工具，Codex 用只读沙箱，Gemini 用拒绝写入和命令的规则，千问的命令行（千问、智谱、DeepSeek、Kimi 都走它）用它的只读档。都实测过写不进去。
-- **可选成员的 key 不经过星枢**：Kimi、DeepSeek 的 key 是你自己粘贴进千问命令行的，存在千问自己的设置里。星枢只读其中的型号编号和 key 的名字。
-- **千问命令行自带的“自动记忆”被星枢关掉了**：它每答完一轮会再调一次模型整理记忆，调完才结束，又慢又多花额度。关的办法是星枢另给它一份设置，不改你自己的千问设置。
-- **审查标记是实的**：只剩一家自审时会明确写出来。
-- **分工是按各家特点排的**，不是在你的项目上测出来的。对话里的“好／一般／差”会汇总到面板，可以据此调整。
-- **已知问题**：`agy` 有[无界面模式卡住的报告](https://github.com/google-antigravity/antigravity-cli/issues/318)，星枢遇到 240 秒没动静就终止它并换人。要靠开发服务器编译的项目（Vite、Next 等）后台截不了图。
-- **只支持 Windows**。
+The avatars in the chat and the full-body art on the dashboard's character page come from the character sheets in [lmy414/ai-chan-sheets](https://github.com/lmy414/ai-chan-sheets); the original character designs are by ZipZipPipe (胖次狐). They are fan works and have nothing to do with the companies. If you do not want them, delete the matching images in `web/avatars/` and avatars fall back to letters.
 
-## 从源码运行
+StarNexus's own mascot was generated by the project author with an AI image tool. It appears as the app icon, on the home page and as the avatar on StarNexus's own messages.
 
-需要 Windows 11、Python 3.10+（自带 `pyw`）和 Git。
+**Desktop pet**: turn it on in Settings and a chibi whale-maid (the small version of the DeepSeek character) stands at the bottom right of your desktop. She is busy when a model is working, paces while waiting for your confirmation, celebrates when a task is done and falls asleep after a long idle. You can drag her around, double-click to return to StarNexus, and right-click for a menu. There are 115 animations in total, from [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet).
+
+</details>
+
+## Safety and limits
+
+- **Your code and questions are sent to the vendors you enabled.** For a project you do not want a vendor to see, disable that vendor in Config first.
+- **API keys are not passed to the CLIs by default**, so they cannot bypass your subscription and quietly bill per use.
+- **Councils and direct answers are read-only**: Claude gets only reading tools, Codex runs in a read-only sandbox, Gemini runs under rules that deny writes and commands, and Qwen Code (used by Qwen, GLM, DeepSeek and Kimi) runs in its read-only mode. All were tested and cannot write.
+- **Keys for optional members never pass through StarNexus**: you paste Kimi and DeepSeek keys into Qwen Code yourself, and they are stored in Qwen Code's own settings. StarNexus reads only the model ids and the names of the keys.
+- **Qwen Code's built-in "auto memory" is switched off by StarNexus**: after every answer it makes one more model call to organise its memory and only then exits, which is slow and costs extra quota. StarNexus turns it off with a separate settings file of its own and does not change your own Qwen settings.
+- **Review labels are honest**: when only one vendor is left and it reviews its own work, that is stated plainly.
+- **Roles are arranged by each vendor's general strengths**, not measured on your project. The "good / fair / poor" ratings you give in conversations are summarised on the dashboard so you can adjust.
+- **Known issues**: `agy` has [reports of hanging in headless mode](https://github.com/google-antigravity/antigravity-cli/issues/318); StarNexus terminates it after 240 seconds of silence and switches to another model. Projects that need a dev server to compile (Vite, Next and so on) cannot be screenshotted in the background.
+- **Windows only.**
+
+## Running from source
+
+Requires Windows 11, Python 3.10+ (with `pyw`) and Git.
 
 ```powershell
 git clone https://github.com/WindLessRuotian/StarNexus.git
@@ -407,87 +412,87 @@ cd StarNexus
 cd desktop; npm.cmd install; node node_modules/electron/install.js; cd ..
 ```
 
-然后双击 `start.cmd`。想先看看流程，双击 `start-demo.cmd` 进演练模式，那里的回答都是预设的，不消耗额度。
+Then double-click `start.cmd`. To see the flow first, double-click `start-demo.cmd` for demo mode, where the answers are canned and no quota is used.
 
-没装 Electron 也能用，会退回 Edge 窗口，只是右侧栏打不开禁止嵌入的网站。`python -m tribody doctor` 可以在命令行里检查三家的状态。
+It also runs without Electron by falling back to an Edge window, except that the right panel cannot open sites that forbid embedding. `python -m tribody doctor` checks the vendors' status from the command line.
 
-### 测试和打包
+### Tests and packaging
 
 ```powershell
-python -m unittest discover -s tests                       # 用替身走真实的进程、git 和 HTTP 路径，不联网、不调用模型
-powershell -ExecutionPolicy Bypass -File packaging/build.ps1   # 打成安装包，输出在 dist/
+python -m unittest discover -s tests                       # stand-ins exercise the real process, git and HTTP paths; no network, no model calls
+powershell -ExecutionPolicy Bypass -File packaging/build.ps1   # builds the installer into dist/
 ```
 
-推送到 `main` 后，GitHub Actions 会自动测试、打包并发布一个新的 Release，版本号的第三位是构建号；只改 `.md` 文件不会触发。前两位在 `tribody/__init__.py` 里改。
+After a push to `main`, GitHub Actions tests, builds and publishes a new Release automatically. The third part of the version number is the build number; pushes that change only `.md` files do not trigger it. The first two parts are set in `tribody/__init__.py`.
 
-### 目录
+### Layout
 
 <details>
-<summary>各个文件管什么（完整的在<a href="docs/详细说明.md#代码结构">详细说明</a>里）</summary>
+<summary>What each file is for (the full list is in the <a href="docs/详细说明.md#代码结构">detailed notes</a>)</summary>
 
-| 文件 | 职责 |
+| File | Responsibility |
 |---|---|
-| `tribody/engine.py` | 对话、排队、主持人和各种做法的流程、撤回、对话压缩 |
-| `tribody/prompts.py` | 给各家的提示词，以及主持人指令的解析 |
-| `tribody/members.py` | 成员登记表：有哪几家、叫什么、怎么装和登录、能干什么 |
-| `tribody/bodies.py` | 各家命令行的参数和事件解析 |
-| `tribody/governor.py` | 状态、额度、冷却，决定派给谁 |
-| `tribody/config.py` | 设置和默认分工，两种策略 |
-| `tribody/router.py` | DeepSeek 预检、保存 key |
-| `tribody/gitops.py` | 快照、隔离副本、应用改动 |
-| `tribody/browser.py`、`browser_mcp.py` | 模型操作内置浏览器：口令、网站授权、动作转发 |
-| `tribody/plugins.py` | 插件：连接 MCP 服务、转发调用、询问和密钥 |
-| `tribody/notes.py`、`skills.py`、`documents.py` | 项目笔记、技能、资料库 |
-| `tribody/viewer.py`、`preview.py`、`shots.py` | 文件查看、项目预览、网页截图 |
-| `tribody/load.py` | 量本程序占了多少 CPU 和内存 |
-| `tribody/server.py` | 只对本机开放的接口 |
-| `tribody/demo_cli.py` | 演练和测试用的替身 |
-| `web/` | 界面：`app.js`、`sky.js`（3D 星图）、`pet/`（桌宠） |
-| `desktop/main.js` | 桌面外壳：窗口、内置浏览器和隔离规则、托盘、桌宠窗口 |
-| `packaging/` | 打包脚本 |
+| `tribody/engine.py` | Conversations, queueing, the host and the flow of each approach, undo, conversation compression |
+| `tribody/prompts.py` | Prompts for each model, and parsing of the host's instructions |
+| `tribody/members.py` | The member registry: who is available, their names, how to install and sign in, what they can do |
+| `tribody/bodies.py` | Arguments and event parsing for each CLI |
+| `tribody/governor.py` | Status, quota, cooldowns, and who gets the work |
+| `tribody/config.py` | Settings and default roles for the two strategies |
+| `tribody/router.py` | DeepSeek pre-check, saving the key |
+| `tribody/gitops.py` | Snapshots, isolated copies, applying changes |
+| `tribody/browser.py`, `browser_mcp.py` | Models operating the built-in browser: tokens, per-site approval, relaying actions |
+| `tribody/plugins.py` | Plugins: connecting MCP servers, relaying calls, prompts and secrets |
+| `tribody/notes.py`, `skills.py`, `documents.py` | Project notes, skills, the library |
+| `tribody/viewer.py`, `preview.py`, `shots.py` | File viewing, project preview, page screenshots |
+| `tribody/load.py` | Measures how much CPU and memory StarNexus uses |
+| `tribody/server.py` | The local-only API |
+| `tribody/demo_cli.py` | Stand-ins for demo mode and tests |
+| `web/` | Interface: `app.js`, `sky.js` (3D star map), `pet/` (desktop pet) |
+| `desktop/main.js` | Desktop shell: window, built-in browser and its isolation rules, tray, pet window |
+| `packaging/` | Packaging scripts |
 
 </details>
 
-## 常见问题
+## FAQ
 
-**需要 API key 吗？**
-Claude、GPT、Gemini 不需要，都是通过官方命令行、用你自己的订阅登录的。要 key 的只有可选的两样：DeepSeek 预检（填在星枢里，加密存在本机），和 Kimi（你自己粘贴在千问的窗口里）。
+**Do I need an API key?**
+Not for Claude, GPT or Gemini: they are signed in with your own subscriptions through the official CLIs. Only two optional things need a key: the DeepSeek pre-check (entered in StarNexus, encrypted and stored locally) and Kimi (which you paste into the Qwen window yourself).
 
-**千问、智谱、Kimi 花的是谁的额度？**
-看型号用的是哪个 key。千问套餐里带的型号（千问、智谱、套餐里的 DeepSeek）花的是套餐；你另外用自己的 key 加进千问命令行的（Kimi、自己加的 DeepSeek）花的是那个平台账户的余额。同一家两种来路都有时，配置里的型号列表会标出每个花的是哪一份。
+**Whose quota do Qwen, GLM and Kimi spend?**
+It depends on which key the model uses. Models included in your Qwen plan (Qwen, GLM, the plan's DeepSeek) spend the plan; models you added to Qwen Code with your own key (Kimi, a DeepSeek you added) spend that platform's account balance. When one vendor has models from both sources, the model list in Config marks which is which.
 
-**启用了千问，为什么没见它干活？**
-可选成员启用以后不会自动进分工。到“配置 → 分工”把它拖进某个角色，或者在话里写 `@千问` 点名。
+**I enabled Qwen. Why is it not doing anything?**
+Optional members do not join the roles automatically after being enabled. Go to Config → Roles and drag it into a role, or mention it with `@千问`.
 
-**缺一家能用吗？**
-能。没装或没登录的那家会自动跳过，它的活按顺位交给别家。
+**Does it work with one vendor missing?**
+Yes. A vendor that is not installed or not signed in is skipped, and its work goes to the next in line.
 
-**它会直接改我的项目吗？**
-不会。改动先写在隔离副本里，出一张改动卡片，你点“应用到项目”才写进去，而且不替你提交 git。
+**Will it change my project directly?**
+No. Changes are written to an isolated copy first and shown as a change card. They are written to your project only when you click "Apply to project", and nothing is committed to git for you.
 
-**Windows 提示“已保护你的电脑”？**
-安装包没有代码签名。点“更多信息”，再点“仍要运行”。
+**Windows says "Windows protected your PC"?**
+The installer is not code-signed. Click "More info", then "Run anyway".
 
-**GPT 的剩余额度一直是空的？**
-它的额度要用过一次之后才查得到，查不到时按正常处理。
+**GPT's remaining quota stays empty?**
+Its quota can only be read after it has been used once. Until then it is treated as normal.
 
-**Gemini 用学校的 edu 账号行吗？**
-Gemini CLI 的个人账号登录已在 2026-06-18 停用，现在用 Antigravity 命令行（`agy`）。[Antigravity 文档](https://antigravity.google/docs/workspace/)说年满 18 岁的 Workspace for Education 用户可以用免费档，前提是学校放行；[Workspace 帮助中心](https://knowledge.workspace.google.com/ai/antigravity)却写着教育账号不可用。两处说法矛盾，以你实际登录的结果为准。如果你的“edu”是个人 Gmail 上的学生版 Google AI Pro，直接用那个 Gmail 登录。
+**Can I use a school edu account for Gemini?**
+Personal sign-in for the Gemini CLI was retired on 2026-06-18; StarNexus now uses the Antigravity CLI (`agy`). The [Antigravity docs](https://antigravity.google/docs/workspace/) say Workspace for Education users aged 18 or over can use the free tier if the school allows it, while the [Workspace help centre](https://knowledge.workspace.google.com/ai/antigravity) says education accounts are not supported. The two contradict each other, so go by what actually happens when you sign in. If your "edu" is the student Google AI Pro plan on a personal Gmail, sign in with that Gmail.
 
-**以前装过单独的“顾问版”？**
-它已经并进这个版本，自动判断。旧顾问版的对话和设置还在 `%LOCALAPPDATA%\StarNexus-Advisor`，这个版本不读也不删。
+**I used to have the separate "Advisor edition" installed?**
+It has been merged into this version, which decides automatically. Conversations and settings from the old Advisor edition are still in `%LOCALAPPDATA%\StarNexus-Advisor`; this version neither reads nor deletes them.
 
-**对话和设置存在哪，怎么备份？**
-在 `%LOCALAPPDATA%\StarNexus\data`（从源码运行是项目里的 `data/`）。退出星枢后把整个文件夹复制走就是备份。
+**Where are conversations and settings stored, and how do I back them up?**
+In `%LOCALAPPDATA%\StarNexus\data` (when running from source, `data/` in the project). Quit StarNexus and copy the whole folder.
 
-## 致谢
+## Acknowledgements
 
-- 分工、额度保护和“完成不等于通过”的思路来自 [TriBody-Agents](https://github.com/AFangTeam/TriBody-Agents)（MIT），顾问策略也参考了它。代码是重新写的，没有复制。和它的主要区别：它是监工台，靠规则文件让 Agent 自己派单，改动直接写进工作区；星枢由程序直接调度，改动先进隔离副本。
-- 匿名会审借鉴了 [llm-council](https://github.com/karpathy/llm-council)；git worktree 隔离借鉴了 [Parallel Code](https://github.com/johannesjo/parallel-code) 和 [Agetor](https://github.com/alamops/agetor)。
-- 各家的角色形象来自 [ai-chan-sheets](https://github.com/lmy414/ai-chan-sheets)（原作 ZipZipPipe），桌宠动画来自 [dsh-pet](https://github.com/PC2005-cloud/dsh-pet)。
+- The ideas of splitting the work, protecting quota and "finished is not the same as passed" come from [TriBody-Agents](https://github.com/AFangTeam/TriBody-Agents) (MIT), which the advisor strategy also draws on. The code was written from scratch and nothing was copied. The main difference: that project is a supervisor console where rule files let agents dispatch work themselves and changes are written straight into the workspace; StarNexus dispatches from the program and puts changes in an isolated copy first.
+- The anonymous council borrows from [llm-council](https://github.com/karpathy/llm-council); git worktree isolation borrows from [Parallel Code](https://github.com/johannesjo/parallel-code) and [Agetor](https://github.com/alamops/agetor).
+- The character art comes from [ai-chan-sheets](https://github.com/lmy414/ai-chan-sheets) (original designs by ZipZipPipe), and the pet animations from [dsh-pet](https://github.com/PC2005-cloud/dsh-pet).
 
-## 许可
+## License
 
-- **代码**按 [MIT 许可](LICENSE) 开源。
-- **角色图和桌宠动画**按 CC BY-NC-SA 4.0 提供（署名、非商业、相同方式共享），不在 MIT 许可的范围内，详见 [`web/avatars/README.md`](web/avatars/README.md) 和 [`web/pet/README.md`](web/pet/README.md)。要商用，请先换掉这些素材。
-- **“星枢娘”的图**由项目作者生成，不适用上面那份 CC BY-NC-SA 许可，怎么授权由项目作者决定。
+- **Code** is open source under the [MIT License](LICENSE).
+- **Character art and pet animations** are provided under CC BY-NC-SA 4.0 (attribution, non-commercial, share-alike) and are not covered by the MIT License. See [`web/avatars/README.md`](web/avatars/README.md) and [`web/pet/README.md`](web/pet/README.md). For commercial use, replace these assets first.
+- **The StarNexus mascot images** were generated by the project author and are not under the CC BY-NC-SA license above; how they are licensed is up to the project author.

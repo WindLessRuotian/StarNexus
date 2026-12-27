@@ -31,6 +31,7 @@ class Member:
     effort: bool = True                 # 思考强度能不能由星枢在启动时指定。不能的（要在它自己的设置里调），配置里就不显示那一排档位
     shares: str = ""                    # 借用哪个成员的命令行和登录（比如套餐里的 DeepSeek、智谱借千问的）。借用的没有自己的安装和登录，额度也是同一份
     family: tuple[str, ...] = ()        # 型号编号以这些开头的归它。几家共用一个命令行时靠这个分清谁用谁的型号；留空的那一家拿走没人认领的
+    meter: bool = True                  # 它的命令行查不查得到剩余额度。查不到的（千问的命令行没有这个功能），界面上改成显示星枢记下的已用量
     wallet: str = ""                    # 额度算在哪一份上。留空：和借用的那一家同一份。填了：它另有自己的 key，额度单独算（实际以命令行设置里各型号用的 key 为准）
     defaults: dict[str, Any] = field(default_factory=dict)  # 它在设置里的默认值。最早的三家写在 config.py 里，这里留空
 
@@ -92,7 +93,7 @@ register(Member(
     forte="看图片，通读长文档、多份文件或整个项目"))
 register(Member(
     # 千问的命令行（Qwen Code，Apache-2.0）。它没有登录和退出的命令：登录是打开它自己的窗口，在里面输入 /auth。
-    "qwen", "千问", names=("Qwen", "通义千问", "通义"), cli="Qwen Code", optional=True, effort=False, color=("#7a6420", "#ead9a3"),  # 颜色取立绘上的金色镶边：她的蓝紫色头发和 Gemini、DeepSeek 太像
+    "qwen", "千问", names=("Qwen", "通义千问", "通义"), cli="Qwen Code", optional=True, effort=False, meter=False, color=("#7a6420", "#ead9a3"),  # 颜色取立绘上的金色镶边：她的蓝紫色头发和 Gemini、DeepSeek 太像
     source="https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1",
     account="登录在千问自己的窗口里做：打开后输入 /auth，选一种登录方式。国内用“切换供应商”里带“中国”的那几项，填的是国内平台的 key。",
     manual=("irm https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1 | iex", "qwen  （打开后输入 /auth，选一种登录方式）"),
@@ -100,7 +101,7 @@ register(Member(
     defaults={"enabled": False, "idle_timeout_s": 300}))
 # 千问的有些登录方式（比如 Token Plan）里除了千问自己的型号，还带别家的。别家各算一个独立的成员：
 # 程序和登录借千问的，型号、会话记录各用各的（见 bodies.Qwen），审查时也算不同的厂家。额度是同一份，一家用完大家一起歇（见 governor）。
-_BORROWED = dict(cli="Qwen Code", optional=True, effort=False, shares="qwen", source=MEMBERS["qwen"].source, manual=MEMBERS["qwen"].manual,
+_BORROWED = dict(cli="Qwen Code", optional=True, effort=False, meter=False, shares="qwen", source=MEMBERS["qwen"].source, manual=MEMBERS["qwen"].manual,
                  defaults={"enabled": False, "idle_timeout_s": 300})
 register(Member(
     "glm", "智谱", names=("GLM", "智谱清言", "Zhipu"), family=("glm",), color=("#3f6f8f", "#9cc7e6"), **_BORROWED,  # 立绘是黑白两色，取她衣饰上的冰蓝

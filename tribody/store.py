@@ -75,6 +75,16 @@ class Store:
                                    "FROM calls WHERE body=? AND at>=? AND status NOT IN ('missing','auth')", (body, since)).fetchone()
         return {"calls_5h": row[0], "tokens_in_5h": row[1], "tokens_out_5h": row[2]}
 
+    def spent(self, body: str, now: float | None = None) -> dict[str, int]:
+        """这一家今天和这个月用了多少 tokens（读入加输出），按本机的日期算。查不到剩余额度的那几家拿这个给用户看。"""
+        day = time.localtime(now if now is not None else time.time())
+        today = time.mktime((day.tm_year, day.tm_mon, day.tm_mday, 0, 0, 0, 0, 0, -1))
+        month = time.mktime((day.tm_year, day.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+        with self._cv:
+            row = self._db.execute("SELECT COALESCE(SUM(CASE WHEN at>=? THEN tokens_in+tokens_out END),0), COALESCE(SUM(tokens_in+tokens_out),0) "
+                                   "FROM calls WHERE body=? AND at>=?", (today, body, month)).fetchone()
+        return {"today": row[0], "month": row[1]}
+
     def recent_calls(self, limit: int) -> list[dict[str, Any]]:
         with self._cv:
             rows = self._db.execute("SELECT at, body, role, run_id, status, seconds, tokens_in + tokens_out FROM calls ORDER BY at DESC LIMIT ?", (limit,)).fetchall()

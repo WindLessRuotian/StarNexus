@@ -147,11 +147,14 @@ function list() {
   $("list").scrollTop = at;
 }
 const left = (b) => (b.quota.length ? Math.round(Math.min(...b.quota.map((q) => q.left_pct))) : null);
+// 查不到剩余额度的那几家（千问的命令行没有这个功能，千问、智谱、Kimi 和动手的 DeepSeek 都走它）：改成显示星枢自己记下的已用量。
+// 数字是读入加输出的 tokens，按本机的日期算今天和本月。它是用掉的，不是剩下的。
+const usedText = (b, short) => (!b.used ? "" : b.used.today ? `${short ? "今天" : "今天用了"} ${count(b.used.today)}` : "今天还没用");
 function stateText(b) {
   if (b.busy) return "工作中";
   if (b.state === "cooling") return `冷却到 ${clock(b.cool_until)}`;
   if (b.state !== "ready") return b.reason;
-  return left(b) !== null ? `剩 ${left(b)}%${b.level === 2 ? "，快到底" : b.level ? "，省着用" : ""}` : b.verified ? "可用" : "待确认";
+  return left(b) !== null ? `剩 ${left(b)}%${b.level === 2 ? "，快到底" : b.level ? "，省着用" : ""}` : b.used ? usedText(b) : b.verified ? "可用" : "待确认";
 }
 function account() {
   const away = S.bodies.filter((b) => b.state !== "ready"), pct = S.bodies.map(left).filter((x) => x !== null), low = pct.length ? Math.min(...pct) : 100;
@@ -161,7 +164,8 @@ function account() {
   $("account").onclick = (e) => menu(e.currentTarget, [...S.bodies.map((b) => h("div", { className: b.id, style: "padding:5px 10px" },
     h("div", { className: "row" }, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("span", { className: "grow" }, b.label), h("span", { className: "soft small" }, stateText(b))),
     b.id === "claude" && S.claude?.advising && h("small", {}, "借的是 Gemini 自带的那份额度，只当顾问"),
-    b.quota.map((q) => h("small", {}, `${quotaName(q.window)} 剩 ${Math.round(q.left_pct)}%${q.resets_at ? `，${day(q.resets_at)} 重置` : ""}`)))), null,
+    b.quota.map((q) => h("small", {}, `${quotaName(q.window)} 剩 ${Math.round(q.left_pct)}%${q.resets_at ? `，${day(q.resets_at)} 重置` : ""}`)),
+    b.used && h("small", {}, `本月用了 ${count(b.used.month)} tokens。查不到剩余额度，这是已用量`))), null,
     S.deepseek.balance.length > 0 && h("div", { className: "row", style: "padding:5px 10px" }, h("i", { className: "dot", style: "--c:var(--deepseek)" }), h("span", { className: "grow" }, "DeepSeek"), h("span", { className: "soft small" }, `余额 ${money(S.deepseek)}`)), S.deepseek.balance.length > 0 && null,
     loadBox(), null,
     { label: "面板", run: () => go("#/usage") }, { label: "配置（模型、分工、技能）", run: () => { confWant = "set"; go("#/usage"); } }, { label: "设置", run: () => go("#/settings") }], { up: true, wide: true });
@@ -899,7 +903,7 @@ function drawHome() {
   box.replaceChildren(
     col("试试这样说", IDEAS.map(([text, tag]) => h("button", { className: "idea", onclick: () => { const b = document.querySelector(".composer textarea"); b.value = text; b.dispatchEvent(new Event("input")); b.focus(); } }, h("span", { className: "grow" }, text), h("small", {}, tag)))),
     col("接着做", recent.length ? recent.map((r) => h("button", { className: "idea", onclick: () => open(r.id) }, h("span", { className: "grow" }, r.title), h("small", {}, { running: "进行中", ready: "等你处理", waiting_plan: "等你确认" }[r.status] || day(r.updated)))) : h("p", { className: "soft small" }, "还没有对话。")),
-    col("各家状态", stars().map((b) => { const n = b.id === "deepseek" ? null : left(b); return h("div", { className: `stat ${b.id}` }, h("span", {}, b.label), h("div", { className: "meter" }, h("i", { style: `width:${n ?? (b.state === "ready" ? 100 : 0)}%` })), h("small", {}, n !== null ? `${n}%` : b.id === "deepseek" && S.deepseek.balance.length ? money(S.deepseek) : b.state === "ready" ? "可用" : b.reason)); })));
+    col("各家状态", stars().map((b) => { const n = b.id === "deepseek" ? null : left(b); return h("div", { className: `stat ${b.id}` }, h("span", {}, b.label), h("div", { className: "meter" }, h("i", { style: `width:${n ?? (b.state === "ready" ? 100 : 0)}%` })), h("small", {}, n !== null ? `${n}%` : b.id === "deepseek" && S.deepseek.balance.length ? money(S.deepseek) : b.state !== "ready" ? b.reason : b.used ? usedText(b, true) : "可用")); })));
   paintHome ||= sky(canvas, { full: false });
   paintHome({ bodies: stars(), live: S.bodies.filter((b) => b.busy).map((b) => ({ body: b.id })), says: {} });
 }
@@ -1140,6 +1144,9 @@ function gauge(b, log) {
     const mine = log.filter((x) => x.body === "deepseek" && x.status === "ok").slice(0, 30), avg = mine.length ? mine.reduce((a, x) => a + x.seconds, 0) / mine.length : 0;
     return h("section", { className: "hud deepseek" }, top, h("div", { className: "big" }, S.deepseek.balance.length ? money(S.deepseek) : "—"), h("div", { className: "facts" }, fact("平均用时", avg ? `${avg.toFixed(2)} 秒` : "—"), calls));
   }
+  if (b.used) // 查不到剩余额度的：不画额度环，写今天和本月用了多少
+    return h("section", { className: `hud ${b.id}` }, top, h("div", { className: "big" }, count(b.used.today), h("small", {}, " tokens · 今天")), h("div", { className: "facts" }, fact("本月用了", count(b.used.month)), calls),
+      h("p", { className: "small soft", title: "千问的命令行没有查剩余额度的功能，所以这里显示的是星枢自己记下的已用量：读入加输出的 tokens，按本机日期算。还剩多少要到它的网页控制台看。" }, "查不到剩余额度，这是已用量"));
   const q = [...b.quota].sort((m, n) => m.left_pct - n.left_pct)[0], pct = q ? Math.round(q.left_pct) : null, x = q && burn(q);
   return h("section", { className: `hud ${b.id}` }, top, h("div", { className: "gauge-in" }, h("div", { className: "big-ring", style: `--p:${pct ?? 0}%`, role: "img", "aria-label": pct === null ? "额度未知" : `剩余 ${pct}%` }, h("b", {}, pct === null ? "—" : pct, pct !== null && h("small", {}, "%"))),
       h("div", { className: "facts" }, fact("每小时用掉", x ? `${x.rate.toFixed(1)}%` : "—"), fact("还能用", !x ? "—" : x.lasts >= x.rest ? "撑到重置" : lasts(x.lasts)), fact("距重置", q?.resets_at ? lasts(Math.max(0, (q.resets_at - Date.now() / 1000) / 3600)) : "—"), calls)),
@@ -1220,7 +1227,7 @@ function meet(from) {
   const show = (id) => {
     const who = CAST[id] || { tag: "", look: "", good: [], job: "" }, b = stars().find((x) => x.id === id), flow = S.config.workflow, roles = S.config.roles, adv = flow.advisor === id, list = posts(id), others = ["host", ...stars().map((x) => x.id)];
     const tag = id === "host" || id === "deepseek" ? who.tag : adv ? "顾问" : flow.flow === "host" && roles.host?.[0] === id ? "主持人" : roles.build?.[0] === id ? "写代码的主力" : roles.review?.[0] === id || flow.review_panel?.[0] === id ? "查逻辑、挑错的那位" : flow.review_panel?.includes(id) ? "审查席上的一位" : "各岗位的替补";
-    const now = !b ? "" : [id === "deepseek" ? (S.deepseek.balance.length ? `余额 ${money(S.deepseek)}` : "") : modelName(id, current(id).model), b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason, id !== "deepseek" && left(b) !== null ? `额度剩 ${left(b)}%` : ""].filter(Boolean).join(" · ");
+    const now = !b ? "" : [id === "deepseek" ? (S.deepseek.balance.length ? `余额 ${money(S.deepseek)}` : "") : modelName(id, current(id).model), b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason, id !== "deepseek" && left(b) !== null ? `额度剩 ${left(b)}%` : id !== "deepseek" ? usedText(b) : ""].filter(Boolean).join(" · ");
     box.style.setProperty("--c", id === "host" ? "#35c2c4" : `var(--${id})`);
     art.src = `/avatars/stand-${id}.png`;
     card.replaceChildren(h("div", { className: "meet-body" },

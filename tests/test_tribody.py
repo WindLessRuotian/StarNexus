@@ -2769,6 +2769,25 @@ class QwenMember(Base):
         self.assertTrue(body.home.is_dir())
         self.assertNotIn("QWEN_RUNTIME_DIR", self.body().env(), "没指定文件夹的（查状态、列型号时）不设")
 
+    def test_members_without_a_quota_reading_show_what_they_used(self):
+        """千问的命令行查不到剩余额度：界面改成显示星枢记下的已用量，今天和本月各多少 tokens。查得到额度的那几家不给这一项。"""
+        store, now = self.app.store, time.time()
+        day = time.localtime(now)
+        midnight = time.mktime((day.tm_year, day.tm_mon, day.tm_mday, 0, 0, 0, 0, 0, -1))
+        first = time.mktime((day.tm_year, day.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+        rows = [(now, "kimi", 7000, 200), (midnight + 1, "kimi", 100, 5), (first - 5, "kimi", 90000, 9), (now, "qwen", 40, 2)]
+        if midnight - 60 >= first:  # 不是每月 1 号时：昨天的算本月、不算今天
+            rows.append((midnight - 60, "kimi", 3000, 30))
+        for at, body, tin, tout in rows:
+            store._db.execute("INSERT INTO calls VALUES(?,?,?,?,?,?,?,?)", (at, body, "answer", "r", "ok", 1.0, tin, tout))
+        store._db.commit()
+        earlier = 3030 if midnight - 60 >= first else 0
+        self.assertEqual((store.spent("kimi", now), store.spent("qwen", now), store.spent("glm", now)), ({"today": 7305, "month": 7305 + earlier}, {"today": 42, "month": 42}, {"today": 0, "month": 0}), "上个月的不算")
+        self.app.config.update({"bodies": {b: {"enabled": True} for b in ("qwen", "kimi")}})
+        view = {b["id"]: b for b in self.app.gov.view()}
+        self.assertEqual((view["kimi"]["meter"], view["kimi"]["used"], view["qwen"]["used"]), (False, {"today": 7305, "month": 7305 + earlier}, {"today": 42, "month": 42}))
+        self.assertEqual((view["claude"]["meter"], view["claude"]["used"], view["gpt"]["used"]), (True, None, None), "查得到剩余额度的照旧看额度")
+
     def test_its_own_auto_memory_is_switched_off(self):
         """千问的命令行每答完一轮会再调一次模型整理长期记忆，调完才退出：多等、多花额度。星枢另给它一份设置把这个关掉，不动用户自己的设置。"""
         cfg = self.app.config.get()
