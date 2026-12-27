@@ -159,6 +159,7 @@ class Body:
     name = ""
     exe = ""
     read_hint = ""  # 只读时补充的说明
+    pieces = False  # 它的文字是一小段一小段来的，显示时要接起来
     hint = ""       # 不管只读还是可写都补充的说明
     # 这一步能下载时告诉它怎么下；不说的话它会先去试 curl，被拒了才回头。
     save_hint = "\n\n（要把网上的文件下载下来：用 xs_web 的 web_save，给它网址就行。星枢会先问用户同不同意，文件存进当前目录的 downloads 文件夹，只保存不运行。不要用命令去下载。）"
@@ -515,6 +516,7 @@ class Codex(Body):
 class Gemini(Body):
     """走 Antigravity CLI（agy）。Gemini CLI 的个人账号登录已于 2026-06-18 停用。"""
 
+    pieces = True
     name, exe = "gemini", "agy"
     # 不说清楚的话，它会反复尝试用命令列目录，被拒后再派子任务，白花半分钟。
     read_hint = "\n\n（当前不能运行命令，也不要派子任务。看文件请直接用 list_dir、find_by_name、grep_search 和 view_file。）"
@@ -728,6 +730,8 @@ class Qwen(Claude):
     - “长期记忆”星枢给它关掉了（见 _quiet_settings）：它每答完一轮要再调一次模型来整理，调完才退出，又慢又多花额度。
     - 用 --model 可以指定登录方式里的任何一个型号，包括套餐里带的别家型号。"""
 
+    pieces = True
+    _streamed = False
     name, exe = "qwen", "qwen"
     hint = ""
     QUIET = ("structured_output", "tool_search", "get_goal", "update_goal", "todo_write")  # 它自己内部用的工具，不算干了什么活，不往步骤里写
@@ -812,7 +816,9 @@ class Qwen(Claude):
         # 型号每次都明说，不靠千问那边“上次选的是哪个”：用户在千问自己的窗口里换了型号，星枢这边各家用的还是各家的
         model = model or next(iter(self.models()), "")
         ours = [name for name, *_ in self.servers()]
-        args = ["--output-format", "stream-json", "--approval-mode", ("yolo" if self.cfg.get("allow_commands") else "auto-edit") if write else "plan"]
+        # 要它边想边报：不加的话，它默想和写长文的时候一声不吭，几分钟没动静就会被当成卡住掐掉（2026-12-27 智谱写讨论的收尾时发生过）。
+        # 实测加上以后，默想的过程也有动静，最长只静了 2.8 秒。
+        args = ["--output-format", "stream-json", "--include-partial-messages", "--approval-mode", ("yolo" if self.cfg.get("allow_commands") else "auto-edit") if write else "plan"]
         if ours and self._spec:
             args += ["--mcp-config", str(self._spec), "--allowed-tools", *[f"mcp__{name}" for name in ours]]
         # 用户在千问自己那边登记的工具服务，这一次一个都不带：只读的步骤里它们可能改东西，星枢管不着。只留星枢自己挂的。
@@ -836,10 +842,17 @@ class Qwen(Claude):
     def on_event(self, ev, out, progress):
         kind = ev.get("type")
         out.session = ev.get("session_id") or out.session
-        if kind == "assistant" and not ev.get("parent_tool_use_id"):
+        if kind == "stream_event" and not ev.get("parent_tool_use_id"):
+            delta = (ev.get("event") or {}).get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text"):  # 默想的内容不显示，只当它还活着
+                self._streamed = True
+                progress("text", str(delta["text"]))
+        elif kind == "assistant" and not ev.get("parent_tool_use_id"):
             for block in (ev.get("message") or {}).get("content") or []:
                 if block.get("type") == "text":
-                    progress("text", block.get("text", ""))
+                    if not self._streamed:  # 整段的这份和刚才一点点来的是同一段话，来过就不重复
+                        progress("text", block.get("text", ""))
+                    self._streamed = False
                 elif block.get("type") == "tool_use" and block.get("name") not in self.QUIET:
                     name, params = str(block.get("name") or ""), block.get("input") if isinstance(block.get("input"), dict) else {}
                     if name == "tool_call":  # 外挂的工具（星枢挂上去的那几组）它是套一层调的：真正的名字和参数在里面
@@ -901,6 +914,8 @@ def make(name: str, config: dict[str, Any]) -> Body:
     borrowed, own = name == "claude" and config["bodies"]["claude"].get("via") == "agy", config["bodies"][name]
     if borrowed and not own.get("bin"):  # 借的是 Gemini 自带的那份：程序就是 Gemini 那个 agy，没单独指路径就跟着它
         own = {**own, "bin": config["bodies"]["gemini"].get("bin", "")}
+    if name in MEMBERS and MEMBERS[name].shares and not own.get("bin"):  # 借别家命令行的（智谱、Kimi 借千问的）：那一家指了路径，它们也跟着用
+        own = {**own, "bin": config["bodies"][MEMBERS[name].shares].get("bin", "")}
     if borrowed and own.get("command") == demo_command("claude"):  # 演练模式：借来的 Claude 说的是 agy 那种话，替身也得换成说那种话的
         own = {**own, "command": demo_command("gemini")}
     if config.get("workflow", {}).get("commands") is True:  # 输入框里那个总开关：打开以后三家动手时都能运行命令，不用一家一家去开

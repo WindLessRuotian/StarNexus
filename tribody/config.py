@@ -83,9 +83,9 @@ DEFAULTS: dict[str, Any] = {
         "plan": ["claude", "gpt", "gemini"],
         "build": ["claude", "gpt", "gemini"],
         "review": ["gpt", "gemini", "claude"],
-        "synth": ["claude", "gpt", "gemini"],
+        # 空着由主持人兼任：讨论和审查的收尾、压缩长对话都归它，Claude 的额度留给写代码。
+        "synth": [],
         "answer": ["claude", "gpt", "gemini"],
-        "route": ["claude", "gpt", "gemini"],
         "browse": ["gemini", "gpt", "claude"],
     },
     "workflow": {
@@ -110,11 +110,7 @@ DEFAULTS: dict[str, Any] = {
         "screenshots": True,
         # 改动涉及网页时，让看图的那位审查者（还有写代码的人）自己在内置浏览器里打开预览页点一点。只碰本机的预览页；桌面窗口没开着就退回只看截图。
         "live_check": True,
-        # 一句话进来以后怎么决定做法。host：交给主持人，它带着完整对话自己决定，每一步都摆在对话里；
-        # route：老办法，先让一个模型只看这一句话，在几种做法里选一种。
-        "flow": "host",
-        # deepseek（要先填 key）或 claude。主持人方式下，选了 deepseek 它只做预检：这句话简单还是复杂，决定主持人用轻量型号还是强型号。
-        # 老办法下，它决定“做什么”。
+        # deepseek（要先填 key）：你没写 @ 时让它先做预检，看这句话是不是接着对上一家说的、简单还是复杂。claude 就是不做预检。
         "router": "claude",
         # 自动判断时，简单的任务用省的型号（各家的 saver_model）。用户点名了模型就不换。
         "auto_light": True,
@@ -130,7 +126,7 @@ DEFAULTS: dict[str, Any] = {
         "step_timeout_s": 2700,
         "check_timeout_s": 900,
     },
-    # 省额规则：剩余低于 low_pct 就少走步骤、小活换省的型号；低于 ask_pct，开发和会审先停下来问用户；
+    # 省额规则：剩余低于 low_pct 就少走步骤、小活换省的型号；低于 ask_pct，开发、讨论和审查先停下来问用户；
     # 一个任务用掉某家 task_pct 个百分点也会停下来问。再低于各家的 reserve_pct 就不派活了。
     "saver": {"on": True, "low_pct": 30, "ask_pct": 15, "task_pct": 40},
     # 让模型操作右侧栏里的网页（读、点、输入）。control 默认关；sites 是用户点过“一直允许”的网站。
@@ -172,9 +168,9 @@ members.watch(_roster)
 # 以前这是单独的一个“顾问版”，现在并进来了，由 workflow.claude_from 和检测结果决定用不用（见 server.App.strategy）。
 ADVISOR: dict[str, Any] = {
     "bodies": {"claude": {"via": "agy", "model": "claude-opus-5-5-medium", "saver_model": "", "effort": "", "reserve_pct": 10, "cap_5h": 3, "idle_timeout_s": 240, "context_tokens": 0}},
-    # 这时的 Claude 用的是反重力里附带的那点额度，比订阅少得多：不主持、不写代码、不占会审的席位，只当顾问。
+    # 这时的 Claude 用的是反重力里附带的那点额度，比订阅少得多：不主持、不写代码、不占审查席，只当顾问。
     "roles": {"host": ["gemini", "gpt"], "scout": ["gemini"], "plan": ["gemini", "gpt"], "build": ["gpt", "gemini"], "review": ["gemini", "gpt"], "synth": ["gemini", "gpt"],
-              "answer": ["gemini", "gpt"], "route": ["gemini", "gpt"], "browse": ["gemini", "gpt"]},
+              "answer": ["gemini", "gpt"], "browse": ["gemini", "gpt"]},
     "workflow": {"planners": ["gemini", "gpt"], "review_panel": ["gemini"], "advisor": "claude"},
 }
 # 两种策略各存各的那几项：在常规策略下调的分工顺序，不影响顾问策略的；反过来也一样。别的设置两边共用。
@@ -286,6 +282,8 @@ def _int(value: Any, low: int, high: int, name: str) -> int:
 
 
 def validate(cfg: dict[str, Any]) -> dict[str, Any]:
+    cfg["workflow"].pop("flow", None)  # 以前可以选不走主持人的老办法，2026-12-27 去掉了；旧设置里还有的话不理它
+    cfg["roles"].pop("route", None)
     if not isinstance(cfg["update_check"], bool):
         raise ValueError("自动检查更新必须是开或关")
     for name in BODIES:
@@ -344,8 +342,6 @@ def validate(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"顾问只能填 {', '.join(BODIES)} 之一，或者留空")
     if flow["claude_from"] not in ("auto", "cli", "agy"):
         raise ValueError("Claude 用哪份额度只能选 auto、cli 或 agy")
-    if flow["flow"] not in ("host", "route"):
-        raise ValueError("决定做法的方式只能选 host 或 route")
     if not cfg["roles"]["host"]:
         raise ValueError("主持人至少要有一家")
     if flow["router"] not in ("claude", "deepseek"):

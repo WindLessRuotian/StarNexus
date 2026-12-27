@@ -53,6 +53,22 @@ INSTALL_LIMIT = 900
 LOGIN_LIMIT = 900
 
 
+def search(folder: Path, exe: str, depth: int = 4, limit: int = 4000) -> list[Path]:
+    """在用户选的文件夹里找某个命令行程序，浅的排前面。只看几层，碰到依赖包的文件夹不进去，免得选了整个盘时一直找下去。"""
+    names = [f"{exe}.exe", f"{exe}.cmd"] if os.name == "nt" else [exe]
+    found, level = [], [folder]
+    for _ in range(depth):
+        below = []
+        for place in level:
+            found += [place / n for n in names if (place / n).is_file()]
+            try:
+                below += [p for p in sorted(place.iterdir()) if p.is_dir() and p.name.lower() not in ("node_modules", "$recycle.bin", "windows") and not p.name.startswith(".")]
+            except OSError:
+                pass  # 没权限看的跳过
+        level = below[:limit]
+    return found
+
+
 def refresh_path() -> None:
     """刚装好的程序写进了系统 PATH，但本进程的 PATH 还是启动时的，从注册表补上。"""
     if os.name != "nt":
@@ -153,6 +169,29 @@ class Setup:
         self.changed()
         if error:
             raise ValueError(error)
+
+    def locate(self, name: str, folder: Path) -> str:
+        """已经装了但没找到（装在别的盘、别的 Windows 账号下装的）：用户指一下文件夹，找到能运行的就记住。返回找到的路径。"""
+        if name not in MEMBERS or MEMBERS[name].shares:
+            raise KeyError
+        if self.demo:
+            raise ValueError("演练模式不改程序路径")
+        cfg = self.config.peek(False) if name == "claude" else self.config.get()
+        for path in search(folder, make(name, cfg).exe):
+            trial = {**cfg, "bodies": {**cfg["bodies"], name: {**cfg["bodies"][name], "bin": str(path)}}}
+            ran = make(name, trial)._query("--version")
+            if ran and ran.returncode == 0:
+                advising = self.config.advising
+                if name == "claude":
+                    self.config.advise(False)  # 找到的是订阅版那个程序，要记在常规策略里，不能记成借 Gemini 额度时用的那个
+                self.config.update({"bodies": {name: {"bin": str(path)}}})
+                self.config.advise(advising)
+                with self._lock:
+                    self._jobs.pop(name, None)  # 之前“已取消”“没有装成”那些话不作数了
+                self.detect()
+                self.changed()
+                return str(path)
+        raise ValueError(f"这个文件夹里没找到能运行的 {MEMBERS[name].cli}。请选它的安装文件夹，里面（或者里面的 bin 文件夹）应该有 {make(name, cfg).exe}.cmd 或 {make(name, cfg).exe}.exe。")
 
     def cancel(self, name: str) -> None:
         with self._lock:

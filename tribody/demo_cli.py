@@ -36,15 +36,14 @@ def respond(who, task, prompt):
     """返回 (正文, 结构化数据)。"""
     if task == "ping":
         return "OK", None
-    if task == "route":
-        said = prompt.split("用户说：")[-1].split("action 选一个")[0]
-        action = "browse" if "browse：" in prompt and re.search("帮我在|网页上点|填一下表", said) else "build" if re.search("写|做|改|加", said) else "chat"
-        fresh = action == "build" and "项目文件夹：没有选" in prompt and "我项目" not in said
-        return "", {"action": action, "target": "演练项目" if fresh else "", "who": "gemini" if "附上的文件" in prompt else "claude", "reason": "（演练）按关键词判断"}
     if task == "host":  # 替身主持人：按字面猜该交给哪种做法。真模型是自己读了、想了再决定的
         said = prompt.split("用户说：")[-1].strip()
-        if re.search("你们|三家|都看|都说|各自", said):
-            return "（演练）你是让几家都参与，所以请几家各自回答。\n@Claude @GPT " + said[:300], None
+        if re.search("讨论|商量", said):
+            return "（演练）还没有答案，要大家一起想，按分工讨论。\n【星枢：讨论】" + said[:300], None
+        if re.search("他俩|各自", said):
+            return "（演练）你要的是这两家各自的话。\n@Claude @GPT " + said[:300], None
+        if re.search("你们|三家|都看|都说|审一下", said):
+            return "（演练）东西已经在那里，要判断行不行，请审查的几家各自看。\n【星枢：审查】" + said[:300], None
         if re.search("帮我在|网页上点|填一下表", said):
             return "（演练）这要在网页上替你动手。\n【星枢：操作浏览器】" + said[:300], None
         if re.search("交给 ?GPT", said, re.I):
@@ -61,6 +60,16 @@ def respond(who, task, prompt):
         return f"（演练）这是 {who} 替身被点名后的回答，没有动任何文件。", None
     if task == "wrap":
         return "（演练）改动做好了：新增了 bill.py。审查的结论在上面，改动还在隔离副本里，等你点应用。", None
+    if task == "brief":
+        return "（演练）共用简报：项目里只有 README.md。", None
+    if task == "propose":
+        return f"（演练）{who} 的方案：先小范围试行。", None
+    if task == "critic":
+        return "", {"say": f"（演练）{who} 的意见：没写什么时候该停。", "disputes": [] if "没有分歧" in prompt else ["先试行还是直接全做"]}
+    if task == "reply":
+        return "", {"say": f"（演练）{who} 的回应：补上停止条件。", "still": ["试行多久"] if "谈不拢吧" in prompt else []}
+    if task == "judge":
+        return f"有条件通过\n（演练）{who} 替身的预设回答：要先补测试。", None
     if task == "scout":
         return "（演练）项目里只有 README.md，没有现成的账单代码，可以直接新建 bill.py。", None
     if task in ("plan", "merge"):

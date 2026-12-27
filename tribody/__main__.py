@@ -77,7 +77,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     if sys.argv[1:2] == ["pick-folder"]:
         from .desktop import pick_window
-        pick_window((sys.argv[2:] or [""])[0])
+        pick_window(*sys.argv[2:4] or [""])
         return 0
     if sys.argv[1:2] in (["browser-mcp"], ["plugins-mcp"]):  # 由三家命令行拉起：给模型提供操作内置浏览器的工具，或者转接用户装的插件
         from . import browser_mcp

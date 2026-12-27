@@ -72,18 +72,18 @@ def open_folder(path: Path) -> bool:
     return webbrowser.open(path.as_uri())
 
 
-def pick_window(initial: str) -> None:
+def pick_window(initial: str, title: str = "") -> None:
     import tkinter
     from tkinter import filedialog
     root = tkinter.Tk()
     root.withdraw()
     root.attributes("-topmost", True)
-    print(filedialog.askdirectory(parent=root, title="选择项目文件夹", initialdir=initial or None, mustexist=True))
+    print(filedialog.askdirectory(parent=root, title=title or "选择项目文件夹", initialdir=initial or None, mustexist=True))
 
 
-def pick_folder(initial: str = "") -> str:
+def pick_folder(initial: str = "", title: str = "") -> str:
     # tkinter 必须在主线程运行，所以放进单独的进程。
-    proc = subprocess.run(helper("pick-folder", initial), cwd=ROOT, capture_output=True,
+    proc = subprocess.run(helper("pick-folder", initial, title), cwd=ROOT, capture_output=True,
                           text=True, encoding="utf-8", creationflags=NO_WINDOW)
     path = proc.stdout.strip()
     return str(Path(path)) if path else ""

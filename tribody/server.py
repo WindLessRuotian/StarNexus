@@ -21,6 +21,7 @@ from .config import BODIES, FROZEN, ROOT, Config, templates
 from .engine import LIVE, Engine, Stop
 from .governor import Governor
 from .update import Updater
+from .members import MEMBERS
 from .setup import Setup, refresh_path
 from .store import Store
 from .viewer import CannotShow, inside, tree
@@ -148,7 +149,7 @@ class App:
                 "models": self.store.kv_get("models") or {}, "skills": self.engine.skills.all(),
                 "browser": {"jobs": self.engine.browser.pending()},  # 等桌面窗口去网页上做的动作
                 "plugins": self.engine.plugins.view(), "packs": self.engine.packs.all(), "templates": templates(),
-                "deepseek": {"key": self.engine.deepseek.has_key(), "note": self.engine.deepseek.note,
+                "deepseek": {"key": self.engine.deepseek.has_key(), "locked": self.engine.deepseek.locked(), "note": self.engine.deepseek.note,
                              "balance": self.engine.deepseek.balance, "balance_at": self.engine.deepseek.balance_at}}
 
     def claude_from(self) -> dict[str, Any]:
@@ -404,6 +405,14 @@ class App:
         if len(path) == 3 and path[0] == "setup":
             if path[2] == "cancel":
                 self.setup.cancel(path[1])
+            elif path[2] == "locate":
+                if path[1] not in MEMBERS or MEMBERS[path[1]].shares:
+                    raise KeyError
+                if self.demo:
+                    raise Stop("演练模式不改程序路径")
+                folder = desktop.pick_folder("", f"{MEMBERS[path[1]].cli} 装在哪个文件夹")
+                if folder:
+                    self.setup.locate(path[1], Path(folder))
             elif path[2] == "logout":
                 if self.busy():
                     raise Stop("还有任务在跑，等它做完再退出登录")

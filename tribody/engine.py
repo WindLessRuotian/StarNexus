@@ -1,4 +1,4 @@
-"""对话引擎：一个对话有多轮，每一轮是直答、三方会审或协作开发。"""
+"""对话引擎：一个对话有多轮，每一轮是直答、讨论、审查或协作开发。"""
 
 from __future__ import annotations
 
@@ -34,7 +34,8 @@ from .skills import Skills
 from .store import Store
 from .viewer import Viewer
 
-MODES = ("auto", "solo", "council", "build", "browse")
+MODES = ("auto", "solo", "talk", "judge", "build", "browse")
+TAGS = "甲乙丙丁戊己庚辛壬癸"  # 匿名回答的编号；不够用时接着用数字
 LIVE = ("running", "waiting_plan", "waiting_quota", "waiting_site")
 SMALL = ("answer", "scout", "synth", "route", "host")  # 小活：额度偏低时可以用省的型号
 SERIOUS = ("blocker", "major")
@@ -78,7 +79,7 @@ class Engine:
         self.plugins = Plugins(config, self.data, store.bump)
         self.downloads = Downloads()
         self._tools_out = False
-        self._asking = threading.Lock()  # 一次只问用户一件事（会审时三家同时在跑）
+        self._asking = threading.Lock()  # 一次只问用户一件事（讨论、审查时几家同时在跑）
         self._noting = threading.Lock()  # 笔记一次只让一个人写
         self._quit = threading.Event()
         # 自动新建的项目放在显眼的地方，别埋在 data 里。
@@ -160,14 +161,14 @@ class Engine:
         return out
 
     def outputs(self) -> list[dict[str, Any]]:
-        """所有对话产出的东西：代码改动、会审结论，以及发过的附件。"""
+        """所有对话产出的东西：代码改动、讨论和审查结论，以及发过的附件。"""
         out = []
         with self._lock:
             for run, turn in self._all_turns():
                 item = {"run": run["id"], "turn": turn["id"], "title": turn["text"][:80], "at": turn["at"], "workspace": run["workspace"]}
                 if turn["changed"]:
                     out.append({**item, "kind": "change", "files": turn["changed"], "outcome": turn["outcome"]})
-                if turn["mode"] == "council" and turn["status"] == "done":
+                if turn["mode"] in ("council", "talk", "judge", "each") and turn["status"] == "done":
                     out.append({**item, "kind": "council"})
                 out += [{**item, "kind": "file", "name": f["name"]} for f in turn["files"]]
         return sorted(out, key=lambda x: -x["at"])
@@ -381,7 +382,7 @@ class Engine:
                 saved.update(check=msg["options"]["check"], setup=msg["options"]["setup"])
             self.config.update({"projects": {run["workspace"]: saved}})
         self._touch(run)
-        work = {"auto": self._auto, "build": self._build, "council": self._council, "solo": self._solo, "browse": self._browse}[msg["mode"]]
+        work = {"auto": self._auto, "build": self._build, "talk": self._talk, "judge": self._judge, "solo": self._solo, "browse": self._browse}[msg["mode"]]
         page = intent.page(msg["text"])
         if page:  # 整句话就是打开网页，哪种模式都直接打开
             work = lambda r, t: self._open(t, page)
@@ -940,8 +941,8 @@ class Engine:
                     return  # 操作浏览器的每一步，后台自己会记一行看得懂的，命令行报的原始名字就不重复了
                 with self._lock:
                     log = step["log"]
-                    if kind == "text" and log and log[-1][0] == "text" and name == "gemini":
-                        log[-1][1] = (log[-1][1] + text)[-6000:]  # agy 逐段输出，拼回一整段
+                    if kind == "text" and log and log[-1][0] == "text" and body.pieces:
+                        log[-1][1] = (log[-1][1] + text)[-6000:]  # 逐段输出的，拼回一整段
                     elif text.strip():
                         log.append([kind, text.strip()[-6000:]])
                         del log[:-60]
@@ -1044,7 +1045,9 @@ class Engine:
         for prev in reversed(run["turns"][:-1]):
             if prev["status"] != "done":
                 continue  # 被停掉的、出错的那几轮跳过
-            if prev["mode"] == "council":
+            if prev["mode"] == "talk":
+                return [], prev  # 讨论的结论是大家的：接着说的话仍归主持人，由它决定要不要再讨论
+            if prev["mode"] in ("each", "judge", "council"):  # council 是以前的会审，旧对话里还有
                 return [b for b in prev["sources"].values() if b in LABELS], prev
             if prev.get("direct") and prev.get("lead") in LABELS:
                 return [prev["lead"]], prev
@@ -1070,7 +1073,8 @@ class Engine:
         self.store.add_call("deepseek", "route", run["id"], got.status, got.seconds, got.tokens_in, got.tokens_out)
         if self._cancel[run["id"]].is_set():
             raise Cancelled
-        to = [b for b in (got.data or {}).get("to", []) if b in spoke]
+        said = {str(x).lower() for x in (got.data or {}).get("to", [])}
+        to = [b for b in spoke if b in said or LABELS[b].lower() in said]  # 它照着名字填（“千问”），内部用的是编号
         if got.data:
             step["body"] = "deepseek"
         self._end(run, step, "done" if got.data else "skipped", (got.data or {}).get("reason") or f"没判断成（{got.error}），按正常难度处理", {**got.data, "to": to} if got.data else None)
@@ -1090,9 +1094,9 @@ class Engine:
             # 点了几家，要的就是这几家各自的话，不综合，也没有主持人的事。DeepSeek 替你补的 @ 和你自己写的 @ 一样对待。
             if not guessed:  # 是 DeepSeek 补的 @ 的话，预检那一步已经写明了
                 self._end(run, self._step(run, "route", "点名"), "done", f"按你点的人来：{'、'.join(LABELS[b] for b in called)} 各自回答，不另外综合。", {"seats": called})
-            turn["mode"], turn["each"] = "council", True
+            turn["mode"], turn["each"] = "each", True
             self._touch(run)
-            return self._council(run, turn, hosts, called, True)
+            return self._each(run, turn, called)
         own = "\n\n".join(f"（{s['title']}）{s['text'][:6000]}" for t in run["turns"][:-1] for s in t["steps"]
                           if called and s.get("body") == called[0] and s["role"] in ("answer", "synth", "host", "build", "review", "browse") and s.get("text"))[-20000:]
         if called and run["workspace"]:  # 单独点了一家，而且有项目：它直接来，问就答，要做就做，不经过主持人
@@ -1145,11 +1149,18 @@ class Engine:
             turn["mode"] = "browse"
             self._touch(run)
             return self._browse(run, turn, called[0] if called else None)
-        if do == "council":
-            turn["mode"], turn["light"] = "council", False  # 会审是特意要几家认真看，不降级
+        if do == "judge":
+            turn["mode"], turn["light"] = "judge", False  # 特意要几家认真看，不降级
             self._touch(run)
-            picked = [b for b in order["seats"] if b not in (advisor, step["body"]) and not self.gov.blocked(b)]
-            return self._council(run, turn, [step["body"], *chain], picked if len(picked) >= 2 else None)
+            return self._judge(run, turn, [step["body"], *chain])
+        if do == "each":  # 用户说了要哪几家各自的话：各答各的，不综合
+            turn["mode"], turn["light"], turn["each"] = "each", False, True
+            self._touch(run)
+            return self._each(run, turn, order["seats"])
+        if do == "talk":
+            turn["mode"], turn["light"] = "talk", False
+            self._touch(run)
+            return self._talk(run, turn, [step["body"], *chain])
         if not run["workspace"]:  # 协作开发要有地方放文件：新东西就照主持人起的名字建一个，否则问用户
             named = re.match(r"\s*项目名\s*[:：]\s*(.+)", turn["brief"])
             if named:
@@ -1305,61 +1316,7 @@ class Engine:
             return
         if self._skill_hands(run, turn):
             return
-        if self.config.get()["workflow"]["flow"] == "host":
-            return self._host(run, turn)
-        pages = preview.pages(self._cwd(run)) if run["workspace"] else []
-        step = self._step(run, "route", "判断")
-        choice = self._deepseek(run, turn, step, pages)
-        if choice:
-            return self._follow(run, turn, step, choice, pages)
-        empty = self.data / "scratch" / "route"  # 空文件夹，免得它顺手去翻项目
-        empty.mkdir(parents=True, exist_ok=True)
-        prompt = prompts.route(turn["prompt"], run["workspace"], pages, bool(run["tree"]), self._history(run, run["turns"][:-1])[-3000:],
-                               [f["name"] for f in turn["files"]], True)
-        res = self._ask(run, step, "route", self._spread(self.config.get()["roles"]["route"]), prompt, empty, schema=prompts.ROUTE_SCHEMA, quick=True)
-        return self._follow(run, turn, step, res.data if res else None, pages)
-
-    def _deepseek(self, run: dict[str, Any], turn: dict[str, Any], step: dict[str, Any], pages: list[str]) -> dict | None:
-        """选了 DeepSeek 就先问它；没 key、出错或在歇着时返回 None，由 Claude 接手。"""
-        if self.config.get()["workflow"]["router"] != "deepseek" or not self.deepseek.ready():
-            return None
-        # 只带最近两轮的开头，去掉代码和本机路径，也不说项目在哪。
-        past = "\n".join(f"用户：{clean(t['text'])[:300]}\n助手：{clean(t['result'])[:200]}" for t in run["turns"][-3:-1])
-        got = self.deepseek.ask(prompts.route(turn["text"], "已选好" if run["workspace"] else "", pages, bool(run["tree"]), past,
-                                              [f["name"] for f in turn["files"]], True))
-        self.store.add_call("deepseek", "route", run["id"], got.status, got.seconds, got.tokens_in, got.tokens_out)
-        if self._cancel[run["id"]].is_set():
-            raise Cancelled
-        if got.data:
-            step["body"] = "deepseek"
-        else:
-            step["notes"].append(f"DeepSeek 没判断成（{got.error}），换 Claude")
-        return got.data
-
-    def _follow(self, run: dict[str, Any], turn: dict[str, Any], step: dict[str, Any], picked: dict | None, pages: list[str]) -> None:
-        choice, res = picked or {}, picked
-        action, target = choice.get("action"), str(choice.get("target") or "").strip()
-        self._end(run, step, "done" if res else "skipped", str(choice.get("reason") or "没判断出来，当作提问处理"), choice)
-        if action == "open" and (re.match(r"https?://", target) or target in pages):
-            return self._open(turn, target)
-        if action == "build":
-            if not run["workspace"] and target:
-                self._new_project(run, turn, target)
-            if not run["workspace"]:
-                turn["need"] = "folder"
-                raise Stop("要改哪个项目？选好文件夹我就接着做。")
-        if action == "browse" and not self.config.get()["browser"]["control"]:
-            turn["need"] = "browser"  # 没开就问用户要不要打开，别让模型白白回答一句“我做不了”
-            raise Stop("这件事要我在右侧的浏览器里替你动手，这个功能现在是关着的。打开以后，每碰一个新网站我都会先问你；收不回来的操作点之前也会先问；密码、付款这类不代做。")
-        if action not in ("build", "council", "browse") and not turn["options"]["chosen"] and choice.get("who") in LABELS:
-            flow = self.config.get()
-            # 顾问不接日常问题，本该给它的交给中枢。
-            turn["options"]["body"] = flow["roles"]["answer"][0] if choice["who"] == flow["workflow"]["advisor"] else choice["who"]
-        turn["mode"] = action if action in ("build", "council", "browse") else "solo"
-        # 会审是特意要几家认真讨论，不降级。
-        turn["light"] = choice.get("size") == "light" and action != "council" and self.config.get()["workflow"]["auto_light"]
-        self._touch(run)
-        return {"build": self._build, "council": self._council, "solo": self._solo, "browse": self._browse}[turn["mode"]](run, turn)
+        self._host(run, turn)
 
     def _new_project(self, run: dict[str, Any], turn: dict[str, Any], name: str) -> None:
         """从零做新东西时自动建一个项目文件夹。"""
@@ -1654,82 +1611,183 @@ class Engine:
         gitops.restore(tree, commit)
         return done
 
-    # —— 会审与直答 ——
+    # —— 审查、讨论与直答 ——
     def _guard_tree(self, run: dict[str, Any]) -> None:
         """只读的一轮若看的是副本，结束后确保副本没被动过。"""
         if run["tree"]:
             gitops.restore(Path(run["tree"]), gitops.head(Path(run["tree"])))
 
-    def _council(self, run: dict[str, Any], turn: dict[str, Any], lead: list[str] | None = None, named: list[str] | None = None, each: bool = False) -> None:
-        """lead：由谁来综合，第一位是主持人。主持人交过来的会审，综合也归主持人；不给就按综合这个角色的顺序找人（老办法，三家都占席）。
-        named：点了名的席位。主持人方式下没点名时，席位是主持人以外的各家——主持人只点名和综合，不另外作答，省一次调用；
-        别家凑不够两方（顾问策略下，或者有一家用不了）时，主持人才补一席。
-        each：只让被点名的几家各自回答，不综合。用户自己 @ 了几家就是这样：他要的是这几家各自的话，不是会审。"""
-        cwd, question = self._cwd(run), self._task(turn)
-        advisor = self.config.get()["workflow"]["advisor"]  # 顾问的额度金贵，不占会审的席位
-        host = lead[0] if lead else None
-        # 没点名时谁该到场：启用了的成员，加上最早的那几家（它们用不了时也列出来说明为什么缺席）。可选的成员没启用，就当它不在名单上。
-        cast = [b for b in LABELS if self.config.get()["bodies"][b]["enabled"] or not MEMBERS[b].optional]
-        if named:
-            pool = [b for b in named if b in LABELS]
-        elif host:
-            pool = [b for b in cast if b not in (advisor, host)]
-            if len([b for b in pool if not self.gov.blocked(b)]) < 2:
-                pool.append(host)
-        else:
-            pool = [b for b in cast if b != advisor]
-        seats = [b for b in pool if not self.gov.blocked(b)]
-        fit = [b for b in seats if self.gov.level(b) < 2]
-        if len(fit) >= 2:  # 够两家就能会审，快到底的歇着
-            self._saving(run, [f"{'、'.join(LABELS[b] for b in seats if b not in fit)} 快到底了，这次不参加会审。"] if len(fit) < len(seats) else [])
-        else:
-            self._gate(run, turn, self._spread(seats)[::-1])
-            fit = seats
-        fit += [b for b in pool if b not in seats]  # 该到而用不了的也列出来，说明为什么缺席
-        # 主持人交过来的会审：作答的各家不带之前的对话，只看主持人写的任务说明和用户的原话。
-        # 之前的对话里往往有主持人自己对同一件事的看法，带上了就谈不上独立；要讨论的内容由主持人写进任务说明。
-        # 用户自己点名的会审没有任务说明，老办法也没有主持人，这两种照旧带上之前的对话，不然各家不知道在说什么。
-        alone = bool(lead) and bool((turn.get("brief") or "").strip())
-        # 每一家都能自己打开内置浏览器看，各用各的一页。开了“操作内置浏览器”就什么网站都能去（照旧先问用户），没开就只看本机的项目预览页。
+    def _look(self, run: dict[str, Any]) -> tuple[bool | str, str]:
+        """只读的步骤给不给看网页：（给 _ask 的开关，提示词里的说明）。每一家都能自己打开内置浏览器，各用各的一页。
+        开了“操作内置浏览器”就什么网站都能去（照旧先问用户），没开就只看本机的项目预览页。"""
         site, roam = self._live(run), self.config.get()["browser"]["control"]
-        look = True if roam else "local!" if site else False
-        prompt = prompts.with_history(prompts.answer(question, bool(run["workspace"]), prompts.look(site, roam)), "" if alone else self._history(run, run["turns"][:-1]))
+        return True if roam else "local!" if site else False, prompts.look(site, roam)
+
+    def _ask_seats(self, run: dict[str, Any], names: list[str], title: str, prompt: str) -> list[tuple[str, str]]:
+        """几家同时各答各的，互相看不到。返回（谁，说了什么）。"""
+        cwd, (look, _) = self._cwd(run), self._look(run)
 
         def one(name: str) -> tuple[str, str] | None:
-            step = self._step(run, "answer", "回答" if each else "独立回答")
+            step = self._step(run, "answer", title)
             res = self._ask(run, step, "answer", [name], prompt, cwd, browser=look, mine=True)
             self._end(run, step, "done" if res else "skipped", res.text if res else "这一席缺席。")
             return (name, res.text) if res else None
 
-        with ThreadPoolExecutor(max_workers=max(1, len(fit))) as pool:
-            got = [a for a in pool.map(one, fit) if a]
+        with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+            got = [a for a in pool.map(one, names) if a]
         self._guard_tree(run)
+        return got
+
+    def _posed(self, run: dict[str, Any], turn: dict[str, Any], prompt: str) -> str:
+        """主持人交过来的，不带之前的对话：里面往往有主持人自己的看法，带上就谈不上独立，要紧的内容由主持人写进任务说明。
+        没有任务说明的（用户自己点名）照旧带上之前的对话，不然各家不知道在说什么。"""
+        return prompt if (turn.get("brief") or "").strip() else prompts.with_history(prompt, self._history(run, run["turns"][:-1]))
+
+    def _each(self, run: dict[str, Any], turn: dict[str, Any], names: list[str]) -> None:
+        """用户点了几家：要的是这几家各自的话，各答各的，不综合。"""
+        names = [b for b in dict.fromkeys(names) if b in LABELS]
+        seats = [b for b in names if not self.gov.blocked(b)]
+        if len([b for b in seats if self.gov.level(b) < 2]) < 2:
+            self._gate(run, turn, self._spread(seats)[::-1])
+        got = self._ask_seats(run, names, "回答", self._posed(run, turn, prompts.answer(self._task(turn), bool(run["workspace"]), self._look(run)[1])))
         if not got:
-            raise Stop("被点名的几家现在都用不了。" if each else "该到场的几家都用不了，没法会审。")
-        if each:  # 各自的回答就是结果，按点名的顺序摆出来
-            turn["sources"] = {str(i + 1): name for i, (name, _) in enumerate(got)}
-            turn.update(result="\n\n".join(f"{LABELS[name]}：\n{text}" for name, text in got), lead=got[0][0])
-            return
-        random.shuffle(got)  # 打乱并匿名，综合者看不出哪份是自己写的
-        tagged = list(zip("甲乙丙", got))
+            raise Stop("被点名的几家现在都用不了。")
+        turn["sources"] = {str(i + 1): name for i, (name, _) in enumerate(got)}
+        turn.update(result="\n\n".join(f"{LABELS[name]}：\n{text}" for name, text in got), lead=got[0][0])
+
+    def _judge(self, run: dict[str, Any], turn: dict[str, Any], hosts: list[str] | None = None) -> None:
+        """审查一个现成的东西行不行：分工图里“审查”那几家各自独立看，再匿名交给“综合”下结论（过、有条件过、不过）。
+        “审查”里能用的不够两家时，按审查的替补顺序补；“综合”空着由主持人兼任。"""
+        flow = self.config.get()
+        advisor = flow["workflow"]["advisor"]  # 顾问的额度金贵，不占审查席
+        spare = [b for b in [*flow["roles"]["review"], *LABELS] if flow["bodies"][b]["enabled"] and b != advisor and not self.gov.blocked(b)]
+        pool = [b for b in dict.fromkeys(flow["workflow"]["review_panel"]) if b != advisor]
+        for name in spare:
+            if len([b for b in pool if not self.gov.blocked(b)]) >= 2:
+                break
+            if name not in pool:
+                pool.append(name)
+        seats = [b for b in pool if not self.gov.blocked(b)]
+        fit = [b for b in seats if self.gov.level(b) < 2]
+        if len(fit) >= 2:  # 够两家就行，快到底的歇着
+            self._saving(run, [f"{'、'.join(LABELS[b] for b in seats if b not in fit)} 快到底了，这次不参加审查。"] if len(fit) < len(seats) else [])
+        else:
+            self._gate(run, turn, self._spread(seats)[::-1])
+            fit = seats
+        question = self._task(turn)
+        got = self._ask_seats(run, fit + [b for b in pool if b not in seats], "审查",  # 该到而用不了的也列出来，说明为什么缺席
+                              self._posed(run, turn, prompts.judge(question, bool(run["workspace"]), self._look(run)[1])))
+        if not got:
+            raise Stop("该来审查的几家都用不了。")
+        random.shuffle(got)  # 打乱并匿名，下结论的人看不出哪份是自己写的
+        tagged = [(TAGS[i] if i < len(TAGS) else str(i + 1), a) for i, a in enumerate(got)]  # 来几家编几个号，一家都不能漏
         turn["sources"] = {tag: name for tag, (name, _) in tagged}
         if len(got) == 1:
             turn.update(verdict="alone", result=got[0][1], lead=got[0][0])
             return
         step = self._step(run, "synth", "综合")
-        res = self._ask(run, step, "synth", lead or [*([turn["options"]["body"]] if turn["options"]["chosen"] else []), *self._spread(self._synths())],
-                        prompts.synth(question, [(tag, text) for tag, (_, text) in tagged]), cwd)
+        res = self._ask(run, step, "synth", [*self._spread(self._synths()), *(hosts or [])], prompts.verdict(question, [(tag, text) for tag, (_, text) in tagged]), self._cwd(run))
         if not res:
-            raise Stop("没有人能做综合，各自的回答仍可查看。" + self._why(step))
+            raise Stop("没有人能下结论，各自的意见仍可查看。" + self._why(step))
+        self._end(run, step, "done", res.text)
+        turn.update(result=res.text, lead=step["body"])
+
+    def _talkers(self, run: dict[str, Any], turn: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """讨论谁参加，按分工图来：“出方案”的提，“审查”的挑；顾问不发言，只在谈不拢时出主意。返回（提的，挑的）。"""
+        flow = self.config.get()
+        advisor, roles = flow["workflow"]["advisor"], flow["roles"]
+        cast = [b for b in LABELS if flow["bodies"][b]["enabled"] and b != advisor and not self.gov.blocked(b)]
+        makers = [b for b in dict.fromkeys(flow["workflow"]["planners"]) if b in cast] or [b for b in [*roles["plan"], *roles["build"], *cast] if b in cast][:1]
+        critics = [b for b in dict.fromkeys(flow["workflow"]["review_panel"]) if b in cast and b not in makers]
+        if len(makers) + len(critics) < 2:  # 至少要有两方才谈得起来
+            critics += [b for b in dict.fromkeys([*roles["review"], *cast]) if b in cast and b not in makers][:1]
+        seats = [*makers, *critics]
+        fit = [b for b in seats if self.gov.level(b) < 2]
+        if 2 <= len(fit) < len(seats):  # 够两方就能谈，快到底的歇着
+            self._saving(run, [f"{'、'.join(LABELS[b] for b in seats if b not in fit)} 快到底了，这次不参加讨论。"])
+            makers, critics = [b for b in makers if b in fit], [b for b in critics if b in fit]
+            if not makers:
+                makers, critics = critics[:1], critics[1:]
+        elif len(fit) < 2:
+            self._gate(run, turn, self._spread(seats)[::-1])
+        return makers, critics
+
+    def _talk(self, run: dict[str, Any], turn: dict[str, Any], hosts: list[str] | None = None) -> None:
+        """讨论：侦察先读一遍写成共用简报，提方案的各提一版，挑毛病的看着这些方案挑；有分歧才回应一轮，还谈不拢就问顾问；最后由“综合”收尾。
+        和审查不同：大家互相看得到，各说各职责内的，不是每人写一整套。"""
+        makers, critics = self._talkers(run, turn)
+        if not makers:
+            raise Stop("现在没有能参加讨论的模型。")
+        flow, cwd, opts = self.config.get(), self._cwd(run), turn["options"]
+        turn["talk"] = {"makers": makers, "critics": critics}
+        self._touch(run)
+        topic = self._task(turn)
+        if not (turn.get("brief") or "").strip():  # 不是主持人交过来的，没有人替他们把前情写清楚
+            topic = prompts.with_history(topic, self._history(run, run["turns"][:-1]))
+        look, tip = self._look(run)
+
+        brief = ""
+        if flow["roles"]["scout"] and opts["use_scout"] and run["workspace"]:
+            step = self._step(run, "scout", "共用简报")
+            res = self._ask(run, step, "scout", self._spread(flow["roles"]["scout"]), prompts.talk_brief(topic), cwd)
+            brief = res.text if res else ""
+            self._end(run, step, "done" if res else "skipped", brief or "没有人能写简报，各家自己看材料。")
+
+        said: list[tuple[str, str]] = []  # （谁 · 干什么，说了什么），后面的人都看得到
+        spoke: list[tuple[str, str]] = []
+
+        def ask_all(who: list[str], title: str, prompt: Any, schema: dict | None = None, extra: str = "") -> list[tuple[str, Any]]:
+            """几家同时说。extra 是结构化回答里要另外列出来的那一栏。"""
+            def one(name: str) -> tuple[str, Any] | None:
+                step = self._step(run, "answer", title)
+                res = self._ask(run, step, "answer", [name], prompt(name), cwd, schema=schema, browser=look, mine=True)
+                if not res:
+                    self._end(run, step, "skipped", "这次没说上话。")
+                    return None
+                # 每条写上是谁说的：别人看的时候分得清，话里有“我”也知道指谁。只留最要紧的几条，不然越谈越细
+                points = [f"{LABELS[name]}：{str(x).strip()}" for x in (res.data or {}).get(extra) or [] if str(x).strip()][:prompts.MAX_POINTS] if schema else []
+                text = str(res.data.get("say") or "") if schema else res.text
+                shown = text + ("\n\n" + ("**要回应的分歧**" if extra == "disputes" else "**仍然谈不拢**") + "\n" + "\n".join(f"- {p}" for p in points) if points else "")
+                self._end(run, step, "done", shown, {extra: points} if schema else None)
+                return name, shown, points
+
+            with ThreadPoolExecutor(max_workers=max(1, len(who))) as pool:
+                got = [x for x in pool.map(one, who) if x]
+            self._guard_tree(run)
+            said.extend((f"{LABELS[name]} · {title}", shown) for name, shown, _ in got)
+            spoke.extend((name, shown) for name, shown, _ in got)
+            return [(name, points) for name, _, points in got]
+
+        proposed = [name for name, _ in ask_all(makers, "提方案", lambda _: prompts.talk_propose(topic, brief, tip))]
+        if not proposed and critics:  # 提方案的都没说上话：让挑毛病的里面来一家提
+            makers, critics = critics[:1], critics[1:]
+            proposed = [name for name, _ in ask_all(makers, "提方案", lambda _: prompts.talk_propose(topic, brief, tip))]
+        table = list(said)  # 先定下来：同一轮里的几家看到的是同一份
+        disputes = [p for _, points in ask_all(critics, "挑毛病", lambda _: prompts.talk_critic(topic, brief, table, tip), prompts.CRITIC_SCHEMA, "disputes") for p in points] if proposed and critics else []
+        if len(proposed) > 1 and not critics:  # 没有专门挑毛病的，就让提方案的互相挑
+            disputes = ["几个方案之间有冲突的地方：对照别人的方案，说明你坚持哪些、改哪些。"]
+        still: list[str] = []
+        if disputes:
+            table = list(said)
+            still = [p for _, points in ask_all(proposed, "回应", lambda name: prompts.talk_reply(topic, brief, table, LABELS[name], disputes), prompts.REPLY_SCHEMA, "still") for p in points]
+        if not spoke:
+            raise Stop("该参加讨论的几家都没说上话。")
+        if len({name for name, _ in spoke}) == 1:
+            turn.update(verdict="alone", result=spoke[-1][1], lead=spoke[-1][0])
+            return
+        advice = self._advise(run, "顾问 · 断分歧", prompts.advise_talk(topic, still, said[-len(proposed):])) if still else ""
+        step = self._step(run, "synth", "综合")
+        res = self._ask(run, step, "synth", [*self._spread(self._synths()), *(hosts or [])], prompts.talk_close(topic, brief, said, advice), cwd)
+        if not res:
+            raise Stop("没有人能收尾，各家的发言仍可查看。" + self._why(step))
         self._end(run, step, "done", res.text)
         turn.update(result=res.text, lead=step["body"])
 
     def _solo(self, run: dict[str, Any], turn: dict[str, Any]) -> None:
         step = self._step(run, "answer", "回答")
         question, flow = self._task(turn), self.config.get()
-        # 用户点名的就只问那家；自动选的人不在，就换别家。主持人方式下，没点名的直答也归主持人那几家。
-        chain = [turn["options"]["body"]] if turn["options"]["chosen"] else self._spread([b for b in flow["roles"]["host"] if b != flow["workflow"]["advisor"]]) if flow["workflow"]["flow"] == "host" \
-            else self._spread([turn["options"]["body"], *flow["roles"]["answer"]])
+        # 用户点名的就只问那家；自动选的人不在，就换别家。没点名的直答归主持人那几家。
+        chain = [turn["options"]["body"]] if turn["options"]["chosen"] else self._spread([b for b in flow["roles"]["host"] if b != flow["workflow"]["advisor"]])
         res = self._ask(run, step, "answer", chain, prompts.answer(question, bool(run["workspace"])), self._cwd(run), resume=True)
         self._guard_tree(run)
         if not res:

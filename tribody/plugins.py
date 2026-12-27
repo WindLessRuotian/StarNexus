@@ -129,7 +129,8 @@ class Server:
         except OSError as exc:
             raise PluginError(f"启动不了：{exc.strerror or exc}。检查一下命令有没有写对、要用的程序装了没有。") from None
         threading.Thread(target=self._read, daemon=True).start()
-        threading.Thread(target=self._drain, daemon=True).start()
+        self._drainer = threading.Thread(target=self._drain, daemon=True)
+        self._drainer.start()
         try:
             got = self.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "starnexus", "version": "1"}}, START)
             self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -151,6 +152,8 @@ class Server:
                 raise PluginError(self._why("插件已经退出了")) from None
 
     def _why(self, text: str) -> str:
+        if not self.alive:  # 它已经退了：等一下把它最后说的话读完，不然有时来不及，用户就看不到原因
+            self._drainer.join(1)
         tail = " ".join(self.noise[-3:]).strip()
         return f"{text}。{('它最后说：' + tail[:400]) if tail else ''}"
 
@@ -173,6 +176,10 @@ class Server:
                 if box:
                     box.append(msg)
                     box[0].set()
+        try:
+            self.proc.wait(1)  # 输出断了多半是正在退出，等它退干净，后面才好问它最后说了什么
+        except subprocess.TimeoutExpired:
+            pass
         for box in list(self._waiting.values()):  # 线断了，别让等着的人一直等
             box[0].set()
 

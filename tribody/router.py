@@ -7,6 +7,7 @@ key 用 Windows 的 DPAPI 加密后存在本机，只有当前 Windows 用户能
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -25,31 +26,24 @@ URL = "https://api.deepseek.com/chat/completions"
 BALANCE_URL = "https://api.deepseek.com/user/balance"
 MODEL = "deepseek-flash"
 TIMEOUT = 8
-ACTIONS = ("open", "chat", "council", "build", "browse")
-# 换用之前的考题：(话, 有没有待定改动, 对的做法, 情形)。情形：has 已选文件夹；none 没选；文件名表示附了文件、没选文件夹。
-# build 在没选文件夹时还要看 target：new 要给出项目名，old 要留空。
-EXAM = [("打开 github 看看有没有类似的粒子效果项目", False, ("open", "chat"), "has", ""), ("让我看看刚才做的网页", False, ("open",), "has", ""),
-        ("按钮颜色改成橙色", False, ("build",), "has", ""), ("粒子动画卡不卡，会不会很费电？", False, ("chat",), "has", ""),
-        ("为什么不用 canvas 以外的方案", False, ("chat",), "has", ""), ("在页脚加上我的邮箱", True, ("build",), "has", ""),
-        ("你们三个讨论一下要不要用 React", False, ("council",), "has", ""), ("解释一下 resize 这段代码", True, ("chat",), "has", ""),
-        ("标题太小了", True, ("build",), "has", ""), ("我想看下 MDN 上 canvas 的文档", False, ("open",), "has", ""),
-        ("帮我做一个番茄钟网页", False, ("build",), "none", "new"), ("把我项目里的登录按钮改成蓝色", False, ("build",), "none", "old"),
-        ("总结一下这份合同", False, ("chat",), "合同.pdf", ""), ("按这份需求把网站做出来", False, ("build",), "需求.docx", "new"),
-        # 带网址不等于“打开”：让模型去读的是提问，让几家都去读的是会审，用户自己想看才是打开
-        ("都看一下这个项目https://github.com/example/starmap", False, ("council",), "has", ""), ("帮我看看这个仓库写得怎么样 https://github.com/example/starmap", False, ("chat",), "has", ""),
-        ("打开 https://github.com/example/starmap", False, ("open",), "has", "")]
-EXAM_HISTORY = "用户：做一个科技感网页\n助手：已新建 index.html，含粒子背景和三张卡片。"
+# 换用之前的考题，考的就是它平时做的预检：（这句话，上一轮是谁回答的，上一轮你说的和回答的开头，难易，接着对谁说）。
+# 难易填 None 是两可，不算分。
+_BEFORE = ("评价一下这个网页", "结论：能用。第一，动画太多，手机上会卡；第二，标题对比度不够。")
+EXAM = [("你好", (), ("", ""), "light", ()), ("把“谢谢你的帮助”翻译成英文", (), ("", ""), "light", ()), ("按钮颜色改成橙色", (), ("", ""), "light", ()),
+        ("一公里等于多少米", (), ("", ""), "light", ()), ("登录后偶尔会跳回首页，查一下原因", (), ("", ""), "normal", ()), ("设计一下订单和退款的数据库表", (), ("", ""), "normal", ()),
+        ("你们讨论一下要不要用 React", (), ("", ""), "normal", ()), ("给支付接口加上重试", (), ("", ""), "normal", ()),
+        ("帮我看看这个仓库写得怎么样 https://github.com/example/starmap", (), ("", ""), "normal", ()),
+        ("那第二点呢", ("GPT",), _BEFORE, None, ("GPT",)), ("用浏览器看看效果", ("GPT",), _BEFORE, None, ("GPT",)), ("你们再想想", ("Claude", "千问"), _BEFORE, None, ("Claude", "千问")),
+        ("帮我做一个番茄钟网页", ("GPT",), _BEFORE, None, ()), ("综合一下，给我一个结论", ("Claude", "千问"), _BEFORE, None, ()), ("明天天气怎么样", ("GPT",), _BEFORE, None, ())]
 
 
 def question(item: tuple) -> str:
-    text, pending, _, case, _ = item
-    has = case == "has"
-    return prompts.route(text, "已选好" if has else "", ["index.html"] if has else [], pending, EXAM_HISTORY if has else "", None if case in ("has", "none") else [case])
+    text, spoke, before, _, _ = item
+    return prompts.precheck(text, None, list(spoke), *before)
 
 
 def grade(item: tuple, data: dict[str, Any]) -> bool:
-    named = bool(str(data.get("target") or "").strip())
-    return data.get("action") in item[2] and (not item[4] or named == (item[4] == "new"))
+    return data.get("size") == (item[3] or data.get("size")) and set(data.get("to") or []) == {x.lower() for x in item[4]}
 
 
 class _Blob(ctypes.Structure):
@@ -89,6 +83,7 @@ def clean(text: str) -> str:
 class DeepSeek:
     def __init__(self, data: Path):
         self.file = data / "deepseek.key"
+        self._opens: dict[tuple[str, int], bool] = {}
         self.note = ""
         self.balance: list[dict[str, str]] = []
         self.balance_at = 0.0
@@ -96,24 +91,54 @@ class DeepSeek:
         self._rest_until = 0.0
         self._lock = threading.Lock()
 
+    def _files(self) -> list[Path]:
+        """加密跟着 Windows 账号走，别的账号存的在这里解不开。两个账号共用一份数据时，后来的那个存在自己名下的文件里，不顶掉前一个的。"""
+        who = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lower()
+        return [self.file.with_name(f"{self.file.stem}-{hashlib.sha256(who.encode()).hexdigest()[:8]}{self.file.suffix}"), self.file]
+
+    def _readable(self, path: Path) -> bool:
+        try:
+            stamp = (str(path), path.stat().st_mtime_ns)
+        except OSError:
+            return False
+        if stamp not in self._opens:  # 界面每次刷新都会问，解过一次就记住结果
+            try:
+                self._opens[stamp] = bool(_dpapi("CryptUnprotectData", path.read_bytes()))
+            except (OSError, ValueError):
+                self._opens[stamp] = False
+        return self._opens[stamp]
+
     def has_key(self) -> bool:
-        return self.file.is_file()
+        """有没有能用的 key。文件在、但这个账号解不开的不算。"""
+        return any(self._readable(p) for p in self._files())
+
+    def locked(self) -> bool:
+        """存过 key，但是用别的 Windows 账号存的，这里解不开，要重新填。"""
+        return not self.has_key() and any(p.is_file() for p in self._files())
 
     def save(self, key: str) -> None:
         key = key.strip()
         if not re.fullmatch(r"[A-Za-z0-9_\-]{16,200}", key):
             raise ValueError("这不像一个 API key，请从 DeepSeek 网站完整复制")
-        self.file.write_bytes(_dpapi("CryptProtectData", key.encode()))
+        mine, shared = self._files()
+        dest = mine if mine.is_file() or (shared.is_file() and not self._readable(shared)) else shared
+        dest.write_bytes(_dpapi("CryptProtectData", key.encode()))
+        self._opens.clear()
         self.note, self._rest_until = "", 0.0
         self.balance, self.balance_at, self._asked = [], 0.0, 0.0
 
     def delete(self) -> None:
-        self.file.unlink(missing_ok=True)
+        for path in self._files():
+            if self._readable(path):  # 别的账号存的不归这里删
+                path.unlink(missing_ok=True)
         self.note, self._rest_until = "", 0.0
         self.balance, self.balance_at, self._asked = [], 0.0, 0.0
 
     def _key(self) -> str:
-        return _dpapi("CryptUnprotectData", self.file.read_bytes()).decode()
+        path = next((p for p in self._files() if self._readable(p)), None)
+        if not path:
+            raise ValueError("没有能用的 DeepSeek key")
+        return _dpapi("CryptUnprotectData", path.read_bytes()).decode()
 
     def read_balance(self, older_than: float = 0) -> bool:
         """查余额，不花钱。返回有没有读到新的。"""
@@ -138,11 +163,11 @@ class DeepSeek:
             self.note, self._rest_until = note, time.time() + seconds
 
     def ask(self, prompt: str, sized: bool = False, flag: str = "", pick: tuple[str, ...] = ()) -> Answer:
-        """出任何问题都返回带原因的 Answer，由调用方换回 Claude。sized：只问“简单还是复杂”，不问做什么。
+        """出任何问题都返回带原因的 Answer，由调用方决定怎么办。sized：预检，问简单还是复杂、接着对谁说。
         flag：只问一件是或不是的事，回答里用这个名字填 true 或 false。
         pick：几样里选一样，回答里的 do 填其中一个；最后一个是“都不是”。"""
         start = time.monotonic()
-        shape = '{"do": "%s", "reason": "只是在问"}' % pick[-1] if pick else '{"%s": false, "reason": "只是在问"}' % flag if flag else '{"to": [], "size": "normal", "reason": "要推理"}' if sized else '{"action": "chat", "target": "", "who": "claude", "size": "normal", "reason": "在提问"}'
+        shape = '{"do": "%s", "reason": "只是在问"}' % pick[-1] if pick else '{"%s": false, "reason": "只是在问"}' % flag if flag else '{"to": [], "size": "normal", "reason": "要推理"}'
         body = {"model": MODEL, "messages": [{"role": "user", "content": prompt + "\n\n只输出 JSON，例如：" + shape}],
                 # temperature 0：这是在做判断，不是在写东西，同一句话每次都该得到同一个结果
                 "response_format": {"type": "json_object"}, "thinking": {"type": "disabled"}, "max_tokens": 300, "temperature": 0}
@@ -154,10 +179,13 @@ class DeepSeek:
             usage = reply.get("usage") or {}
             out.tokens_in, out.tokens_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
             data = json.loads(reply["choices"][0]["message"]["content"])
-            if not isinstance(data, dict) or (data.get("do") not in pick if pick else not isinstance(data.get(flag), bool) if flag else data.get("size") not in ("light", "normal") if sized else data.get("action") not in ACTIONS):
+            if not isinstance(data, dict) or (data.get("do") not in pick if pick else not isinstance(data.get(flag), bool) if flag else data.get("size") not in ("light", "normal")):
                 raise ValueError("没有按格式回答")
-            out.data = {"do": data["do"], "reason": str(data.get("reason") or "")[:60]} if pick else {flag: data[flag], "reason": str(data.get("reason") or "")[:60]} if flag else {"size": data["size"], "reason": str(data.get("reason") or "")[:60],
-                        "to": [x.strip().lower() for x in (data.get("to") if isinstance(data.get("to"), list) else []) if isinstance(x, str)]} if sized else {"action": data["action"], "target": str(data.get("target") or ""), "who": str(data.get("who") or "").lower(), "size": "light" if data.get("size") == "light" else "normal", "reason": str(data.get("reason") or "")[:60]}
+            why = {"reason": str(data.get("reason") or "")[:60]}
+            if pick or flag:
+                out.data = {"do": data["do"], **why} if pick else {flag: data[flag], **why}
+            else:
+                out.data = {"size": data["size"], **why, "to": [x.strip().lower() for x in (data.get("to") if isinstance(data.get("to"), list) else []) if isinstance(x, str)]}
             out.status, self.note = "ok", ""
         except urllib.error.HTTPError as exc:
             exc.close()
@@ -209,8 +237,9 @@ class DeepSeek:
         self._rest_until = 0.0
 
         def one(item: tuple) -> dict[str, Any]:
-            got = self.ask(question(item))
-            return {"text": item[0], "got": (got.data or {}).get("action", ""), "ok": bool(got.data) and grade(item, got.data),
+            got = self.ask(question(item), sized=True)
+            said = got.data or {}
+            return {"text": item[0], "got": f"{'简单' if said.get('size') == 'light' else '普通'}，接着对 {'、'.join(said.get('to') or []) or '没有谁'} 说" if said else "", "ok": bool(got.data) and grade(item, got.data),
                     "error": got.error, "seconds": round(got.seconds, 2), "tokens": got.tokens_in + got.tokens_out, "status": got.status,
                     "tokens_in": got.tokens_in, "tokens_out": got.tokens_out}
 

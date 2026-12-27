@@ -8,7 +8,7 @@ const TOKEN = document.querySelector("meta[name=token]").content;
 const NAMES = new Proxy({ claude: "Claude", gpt: "GPT", gemini: "Gemini", deepseek: "DeepSeek" }, { get: (base, id) => S?.members?.find((b) => b.id === id)?.label || base[id] });
 const EFFORT = { low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
 // 做法由系统判断，这里只用来在对话里标出这一轮走了哪条路。
-const MODES = { council: "三方会审", build: "协作开发" };
+const MODES = { council: "会审", judge: "审查", talk: "讨论", build: "协作开发" }; // 会审只在旧对话里有，现在并进审查了
 const VERDICT = {
   pass: ["good", "其他厂商的模型审查过，没有未解决的严重问题。"],
   same_vendor: ["warn", "没有严重问题，但审查者和主笔来自同一家，独立性有限。"],
@@ -379,13 +379,13 @@ function composer(key) {
     btn.disabled = !halt && empty;
     btn.onclick = halt ? stop : send;
     haltBtn.hidden = !(busy && !empty); haltBtn.onclick = stop;
-    box.placeholder = route.page !== "chat" ? (S.config.workflow.flow === "host" ? "想做什么？输入 / 用技能，输入 @ 点名让谁来看" : "想做什么？输入 / 可以用技能") : run?.status === "waiting_plan" ? "想改计划就写在这里" : busy ? "继续写，这一轮结束后会自动发送" : "回复";
+    box.placeholder = route.page !== "chat" ? "想做什么？输入 / 用技能，输入 @ 点名让谁来看" : run?.status === "waiting_plan" ? "想改计划就写在这里" : busy ? "继续写，这一轮结束后会自动发送" : "回复";
   }
   // 打出 @ 就列出几家让你点：点一家是让它直接回答，点两家以上是让它们各自独立回答、主持人综合
   const mention = (anchor) => menu(anchor, S.bodies.filter((b) => b.state === "ready").map((b) => ({ label: "@" + b.label, hint: S.config.workflow.advisor === b.id ? "顾问" : S.config.roles.host?.[0] === b.id ? "主持人" : "", run: () => {
     const at = box.selectionStart, v = box.value; box.value = `${v.slice(0, at)}${b.label} ${v.slice(at)}`; d.text = box.value; box.focus(); box.selectionStart = box.selectionEnd = at + b.label.length + 1; size(); draw(); } })), { up: true });
   box.addEventListener("input", (e) => { d.text = box.value; size(); draw(); if (box.value === "/") skills(box);
-    const at = box.selectionStart; if (e.data === "@" && S.config.workflow.flow === "host" && !/[A-Za-z0-9.]/.test(box.value[at - 2] || "")) mention(box); });
+    const at = box.selectionStart; if (e.data === "@" && !/[A-Za-z0-9.]/.test(box.value[at - 2] || "")) mention(box); });
   box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (box.value.trim() || d.files.length) send(); } });
   box.addEventListener("paste", (e) => { const files = [...e.clipboardData.files]; if (files.length) { e.preventDefault(); add(files); } });
 
@@ -422,7 +422,7 @@ const tools = (s) => {
 const FACE = { claude: "C", gpt: "G", gemini: "✦", deepseek: "D", host: "枢" };
 const ROUTED = { open: "打开网页就行", chat: "直接回答", council: "请几家各自说说看法", build: "要动手做，走协作开发", browse: "要在浏览器里替你操作" };
 // 主持人把事情交出去时，对话里写明它决定了什么
-const HANDED = { council: "请几家各自独立回答，回来由我综合", build: "要改文件，交给协作开发（出方案、写、审）", browse: "在右侧的浏览器里替你操作", open: "打开网页给你看", delegate: "交给更合适的一家来答" };
+const HANDED = { council: "请几家各自独立回答，再综合", judge: "请审查的几家各自独立判断，最后给出过还是不过", each: "请它们各自回答，不综合", talk: "按分工讨论", build: "要改文件，交给协作开发（出方案、写、审）", browse: "在右侧的浏览器里替你操作", open: "打开网页给你看", delegate: "交给更合适的一家来答" };
 // —— 量气泡的高度 ——
 // 气泡要不要显示“展开”，得量一下内容有没有超出，这要读排版的结果。一条一条量的话，每量一次浏览器就把整页重排一遍：
 // 480 条消息的对话，打开要三秒，全花在这上面。所以攒到一帧里一起量（先全改、再全读、最后全写，只排一次版），
@@ -520,7 +520,7 @@ function pump() {
 function stepMsg(t, s, final) {
   if (s.role === "user") return h("div", { className: "user" }, h("div", {}, s.text));
   const who = s.body || "host", busy = s.status === "running", d = s.data || {};
-  const tag = t.mode === "council" && !t.each && s.role === "answer" && Object.entries(t.sources).find(([, b]) => b === s.body)?.[0];
+  const tag = ["council", "judge"].includes(t.mode) && !t.each && s.role === "answer" && Object.entries(t.sources).find(([, b]) => b === s.body)?.[0];
   const model = s.model ? modelName(s.body, bySlug(s.body) ? s.model.replace(/-(low|medium|high|xhigh|max)$/, "") : s.model) : "";
   const meta = [model, s.ended && s.role !== "check" ? span(s.ended - s.started) : "", final && t.light && !t.options.chosen ? "任务简单，自动用了轻量模型" : ""].filter(Boolean).join(" · ");
   const used = tools(s), findings = s.role === "review" ? d.findings || [] : [];
@@ -536,8 +536,8 @@ function stepMsg(t, s, final) {
     body = [h("p", {}, writer && writer !== s.body && h("span", { className: `at ${writer}` }, `@${NAMES[writer]} `), s.status === "failed" ? "没审完。" : findings.length ? `看完了，有 ${findings.length} 条意见。` : "看完了，没有发现问题。", d.summary && h("span", { className: "soft" }, inline(d.summary))),
     findings.map((f) => h("div", { className: "finding" }, h("span", { className: `sev ${f.severity}` }, SEV[f.severity] || f.severity), h("code", {}, f.file + (f.line ? `:${f.line}` : "")), h("p", {}, inline(f.issue)), f.suggestion && h("p", { className: "soft" }, "建议：", inline(f.suggestion))))]; }
   // 主持人把事情交出去的那一步：先是它说的理由，再明写它决定了什么，交出去的任务说明可以点开看
-  else if (s.role === "host" && HANDED[d.do]) { const seats = d.do === "council" ? Object.values(t.sources || {}).filter((b) => NAMES[b]) : [], at = (b) => h("span", { className: `at ${b}` }, `@${NAMES[b]} `);
-    body = [s.text && md(s.text), h("p", { className: "decide" }, h("b", {}, "决定："), d.do === "delegate" && NAMES[d.who] ? [at(d.who), "来答"] : seats.length ? [seats.map(at), "各自独立回答，回来由我综合"] : HANDED[d.do], d.do === "build" && d.simple ? "；事情小，走简化的流程" : "", d.do === "open" && d.task ? `：${d.task}` : "", "。"),
+  else if (s.role === "host" && HANDED[d.do]) { const seats = ["council", "judge", "each"].includes(d.do) ? Object.values(t.sources || {}).filter((b) => NAMES[b]) : [], at = (b) => h("span", { className: `at ${b}` }, `@${NAMES[b]} `);
+    body = [s.text && md(s.text), h("p", { className: "decide" }, h("b", {}, "决定："), d.do === "delegate" && NAMES[d.who] ? [at(d.who), "来答"] : d.do === "talk" && t.talk ? ["按分工讨论，", t.talk.makers.map(at), "提方案", t.talk.critics.length ? ["，", t.talk.critics.map(at), "挑毛病"] : "，互相挑毛病"] : seats.length ? [seats.map(at), d.do === "each" ? "各自回答，不综合" : d.do === "judge" ? "各自独立审查，最后给出过还是不过" : "各自独立回答，再综合"] : HANDED[d.do], d.do === "build" && d.simple ? "；事情小，走简化的流程" : "", d.do === "open" && d.task ? `：${d.task}` : "", "。"),
     d.task && d.do !== "open" && h("details", { className: "used" }, h("summary", {}, "交出去的任务说明"), h("pre", { className: "out" }, d.task))]; }
   else body = md(s.text || (s.status === "failed" ? "没完成。" : ""));
   const aside = s.role === "route" || ["saver", "compact"].includes(s.role);
@@ -577,17 +577,17 @@ function needCard(t, last) {
 }
 /** 返回这一轮要显示的一组节点。old：上一次画出来的消息（编号 → 节点），内容没变的直接沿用。 */
 function turnView(t, last, old) {
-  const msg = (s, fin) => keep(old, "s" + s.id, JSON.stringify([s, fin, t.mode, t.sources, t.light, t.options.chosen]), () => stepMsg(t, s, fin));
-  // 这一轮是哪种做法。会审：交给主持人安排的，几家各自回答，主持人综合。你自己 @ 了几家的不算会审：它们各自回答就完了。
-  const kind = t.direct ? (t.mode === "build" ? "点名直接做" : "") : t.mode === "council" ? (t.each ? "点名，各自回答" : S.config.workflow.flow === "host" ? "会审" : MODES.council) : MODES[t.mode];
+  const msg = (s, fin) => keep(old, "s" + s.id, JSON.stringify([s, fin, t.mode, t.sources, t.talk, t.light, t.options.chosen]), () => stepMsg(t, s, fin));
+  // 这一轮是哪种做法。你自己 @ 了几家的：它们各自回答就完了，不综合。
+  const kind = t.direct ? (t.mode === "build" ? "点名直接做" : "") : t.each ? "点名，各自回答" : MODES[t.mode];
   const steps = t.steps.filter((s) => !["user", "route"].includes(s.role)), out = [h("div", { className: "user", id: "t-" + t.id },
     t.files.length > 0 && h("span", { className: "files" }, t.files.map((f) => f.image ? thumb(f.path, f.name) : h("button", { className: "chip", title: "在右侧查看", onclick: () => viewFile("file", f.path) }, icon("file", 14), h("span", {}, f.name)))), h("div", {}, t.text), h("span", { className: "under" }, h("button", { className: "undo", title: "把这条消息和它后面的内容从对话里移走，原话回到输入框", onclick: () => retract(t) }, "撤回"), kind && h("small", {}, kind)))];
   if (t.mode === "notice") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 星枢自己回的一句话：这件事现在做不了，差什么
   if (t.mode === "apply") { out.push(h("div", { className: "bubble", style: "margin:6px 0 0 45px" }, md(t.result))); return out; } // 你说了一句“应用”或“不要了”，星枢自己办的，没有经过哪个模型
   if (t.mode === "open") { for (const s of t.steps) if (s.role === "host") out.push(msg(s, false)); // 是主持人决定打开的话，它的理由也摆出来
     out.push(h("p", {}, t.result, "　", h("button", { onclick: () => showPage(t.open) }, "再打开一次"))); return out; }
-  // 最后交给你的那句话：直答是那一个回答，会审是综合，协作开发和操作浏览器是最后一次动手的回复。
-  const final = t.mode === "council" ? steps.find((s) => s.role === "synth") || (t.verdict === "alone" ? steps.find((s) => s.body === t.lead && s.text) : null)
+  // 最后交给你的那句话：直答是那一个回答，讨论和审查是综合，协作开发和操作浏览器是最后一次动手的回复。
+  const final = ["council", "judge", "talk", "each"].includes(t.mode) ? steps.find((s) => s.role === "synth") || (t.verdict === "alone" ? steps.find((s) => s.body === t.lead && s.text) : null)
     : t.mode === "build" ? steps.filter((s) => s.role === "host" && s.title === "交代" && s.status === "done").at(-1) || steps.filter((s) => s.role === "build" && s.status === "done").at(-1) : steps.at(-1);
   const group = !["solo", "auto"].includes(t.mode); // 几家一起干活的轮次，把谁判断的、谁干了什么都摆出来
   for (const s of t.steps) {
@@ -595,7 +595,7 @@ function turnView(t, last, old) {
     // 各自回答的那种，每一家的回答都是给你的结果，都默认展开
     out.push(msg(s, (t.each ? s.role === "answer" : s === final) && s.status === "done" && !(t.mode === "build" && t.status === "running")));
   }
-  if (t.verdict === "alone") out.push(h("p", { className: "warn small" }, "这次只有一家在场，没有形成会审。"));
+  if (t.verdict === "alone") out.push(h("p", { className: "warn small" }, t.mode === "talk" ? "这次只有一家说上话，没有形成讨论。" : "这次只有一家在场，没有别人的意见可以对照。"));
   if (t.verdict === "empty") out.push(h("p", { className: "warn small" }, "主笔没有改动任何文件。"));
   if (t.ended && group && t.steps.length > 2) out.push(h("p", { className: "small soft", style: "margin:4px 0 0 45px" }, `这一轮一共用了 ${span(t.ended - t.at)}。`));
   if (t.changed.length && t.status !== "running") out.push(changeCard(t));
@@ -895,7 +895,7 @@ function stars() {
   const star = hands ? { ...hands, state: pre ? "ready" : hands.state } : d.key ? { id: "deepseek", label: "DeepSeek", state: pre ? "ready" : "off", reason: d.note || "没有启用", calls_5h: d.calls_5h || 0, busy: 0, quota: [] } : null;
   return [...S.bodies.filter((b) => b.id !== "deepseek"), ...(star ? [star] : [])];
 }
-const IDEAS = [["做一个番茄钟网页，能开始、暂停、重置", "做东西"], ["帮我打开 B 站", "看网页"], ["你们三家讨论一下：个人博客用什么搭最省心", "会审"], ["/讲明白 什么是向量数据库", "提问"]];
+const IDEAS = [["做一个番茄钟网页，能开始、暂停、重置", "做东西"], ["帮我打开 B 站", "看网页"], ["你们讨论一下：个人博客用什么搭最省心", "讨论"], ["/讲明白 什么是向量数据库", "提问"]];
 function drawHome() {
   const box = $("home-more");
   if (!box) return;
@@ -941,7 +941,7 @@ const upload = act(async (files) => {
   libKind = "docs"; await libraryPage();
 });
 async function libraryPage() {
-  const { docs, items } = await api("library"), names = { change: "代码改动", council: "会审结论", file: "对话附件" };
+  const { docs, items } = await api("library"), names = { change: "代码改动", council: "讨论和审查结论", file: "对话附件" };
   if (route.page !== "library") return;
   const picker = h("input", { type: "file", multiple: true, hidden: true, onchange: () => upload([...picker.files]) });
   const use = (x) => { const d = drafts.get("new") || { text: "", files: [] }; if (!d.files.some((f) => f.path === x.path)) d.files.push({ ...x, thumb: "" }); drafts.set("new", d); go("#/new"); };
@@ -967,25 +967,23 @@ addEventListener("drop", (e) => { if (route.page === "library" && e.dataTransfer
 let exam = null; // 最近一次对比结果，切换页面后还能看到
 const KEY_PAGE = "https://platform.deepseek.com/api_keys";
 function routerCard() {
-  const d = S.deepseek, on = S.config.workflow.router === "deepseek", hosted = S.config.workflow.flow === "host", use = (router) => act(async () => { S = await api("config", { workflow: { router } }); pluginsPage(); });
+  const d = S.deepseek, on = S.config.workflow.router === "deepseek", use = (router) => act(async () => { S = await api("config", { workflow: { router } }); pluginsPage(); });
   const fill = act(async () => {
     const v = await ask({ title: "填写 DeepSeek 的 API key", text: "加密后只存在这台电脑上，填完后界面也看不到原文。不要把 key 发到任何聊天里。", ok: "保存", fields: [{ label: "API key", hint: "sk-…", secret: true }] });
     if (v) { S = await api("deepseek", { key: v[0] }); exam = null; pluginsPage(); }
   });
   const test = act(async (e) => { e.currentTarget.textContent = "正在考十几道题……"; try { exam = await api("deepseek", { exam: true }); S = await api("state"); } finally { pluginsPage(); } });
   return h("section", { className: "card" }, h("div", { className: "row" }, h("i", { className: `dot ${on && !d.note ? "" : "off"}`, style: "--c:var(--deepseek)" }), h("h3", {}, "DeepSeek"),
-      h("span", { className: "soft small grow" }, hosted ? (!d.key ? "没有填 key，现在不做预检" : d.note ? `${d.note}，暂时不做预检` : on ? "正在负责预检：是不是接着说、简单还是复杂" : "key 已保存，没有启用")
-        : !d.key ? "没有填 key，现在由 Claude 判断意图" : d.note ? `${d.note}，暂时由 Claude 判断` : on ? "正在负责判断意图" : "key 已保存，没有启用"),
+      h("span", { className: "soft small grow" }, (!d.key ? `${noKey()}，现在不做预检` : d.note ? `${d.note}，暂时不做预检` : on ? "正在负责预检：是不是接着说、简单还是复杂" : "key 已保存，没有启用")),
       d.key ? h("button", { onclick: test }, on ? "重新对比" : "对比并启用") : h("button", { onclick: fill }, "填写 key"),
       d.key && h("button", { onclick: use(on ? "claude" : "deepseek") }, on ? "停用" : "直接启用")),
-    h("p", { className: "small soft" }, hosted ? "现在是主持人方式：DeepSeek 只做预检。你没写 @ 时，它先看一眼这句话是不是接着对上一轮回答的那一家（或那几家）说的，是就替你补上 @；再看这句话简单还是复杂，简单的话主持人用轻量型号。判错了对话里看得到，加上 @ 再说一遍就行。它不写代码也不参加会审，出错或余额用完时就不预检。会发给它：你这句话、附件的文件名；上一轮是点名回答的时候，再加上那一轮你的话和回答的开头（去掉代码和本机路径）。不发文件内容。"
-      : "只用来判断你想做什么、该由谁来做，不写代码也不参加会审。出错或余额用完时自动换回 Claude。会发给它：你这句话、最近两轮对话的开头、附件和项目里网页的文件名；不发文件内容、代码和本机路径。"),
+    h("p", { className: "small soft" }, "DeepSeek 只做预检。你没写 @ 时，它先看一眼这句话是不是接着对上一轮回答的那一家（或那几家）说的，是就替你补上 @；再看这句话简单还是复杂，简单的话主持人用轻量型号。判错了对话里看得到，加上 @ 再说一遍就行。它不写代码也不参加讨论，出错或余额用完时就不预检。会发给它：你这句话、附件的文件名；上一轮是点名回答的时候，再加上那一轮你的话和回答的开头（去掉代码和本机路径）。不发文件内容。"),
     d.key && h("label", { className: "sw", title: "记项目笔记、压缩长对话这两样纯文字的活交给它做，省下 Claude、GPT、Gemini 的额度；它做不了时照旧由三家来。开着的话，对话的原文会发给 DeepSeek（一眼能认出的密钥会先抹掉），按量从你的余额里扣。写代码、审查、出方案、回答你的问题不会交给它。" },
       h("input", { type: "checkbox", checked: S.config.workflow.deepseek_chores, onchange: act(async (e) => { S = await api("config", { workflow: { deepseek_chores: e.target.checked } }); pluginsPage(); toast(e.target.checked ? "记笔记和压缩对话交给 DeepSeek 了" : "记笔记和压缩对话换回三家来做"); }) }), h("i"), h("span", {}, "记笔记、压缩对话也交给它")),
     !d.key && h("p", { className: "setup small" }, "先在 DeepSeek 网站注册、充值，新建一个 key，再回来填写。 ", h("button", { onclick: act(() => api("open-url", { url: KEY_PAGE })) }, "打开网站")),
-    exam && h("div", { className: "small" }, h("p", { className: exam.enabled ? "good" : "warn" }, exam.error ? `没考成：${exam.error}。继续由 Claude 判断。` : `对了 ${exam.right}/${exam.total}，平均 ${exam.seconds} 秒（Claude 平均要 2 秒多）。${exam.enabled ? "已启用。" : "没有全对，先不启用。"}`),
+    exam && h("div", { className: "small" }, h("p", { className: exam.enabled ? "good" : "warn" }, exam.error ? `没考成：${exam.error}。先不做预检。` : `对了 ${exam.right}/${exam.total}，平均 ${exam.seconds} 秒。${exam.enabled ? "已启用。" : "没有全对，先不启用。"}`),
       exam.rows.filter((r) => !r.ok && !exam.error).map((r) => h("p", { className: "soft" }, `“${r.text}” 判断成了 ${r.got || r.error}`))),
-    d.key && h("div", { className: "row" }, h("button", { onclick: fill }, "更换 key"), h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: "删除保存的 key？", text: "会从这台电脑上删掉，并换回 Claude 判断。DeepSeek 网站上的 key 不受影响。", ok: "删除", danger: true })) { S = await api("deepseek", { delete: true }); exam = null; pluginsPage(); } }) }, "删除 key")));
+    d.key && h("div", { className: "row" }, h("button", { onclick: fill }, "更换 key"), h("button", { className: "plain danger", onclick: act(async () => { if (await ask({ title: "删除保存的 key？", text: "会从这台电脑上删掉，以后就不做预检。DeepSeek 网站上的 key 不受影响。", ok: "删除", danger: true })) { S = await api("deepseek", { delete: true }); exam = null; pluginsPage(); } }) }, "删除 key")));
 }
 // 技能、插件、DeepSeek 这几块改完以后要重画的地方：它们现在都在面板的“配置”里。
 const pluginsPage = () => { conf?.ext(); conf?.slide(); };
@@ -1057,6 +1055,8 @@ function pluginCards() {
       p.tools.length > 0 && h("details", { className: "adv" }, h("summary", {}, "它提供的工具"), p.tools.map((t) => h("p", { className: "small", style: "margin-top:6px" }, h("b", {}, t.name), t.quiet ? "（只读）" : "", "　", h("span", { className: "soft" }, t.description)))))), ...packCards];
 }
 // —— 配置向导 ——
+// 加密跟着 Windows 账号走：换了账号，以前存的就解不开了
+const noKey = () => (S.deepseek.locked ? "以前的 key 是用别的 Windows 账号存的，这里打不开，要重新填" : "没有填 key");
 const toolReady = (t) => t.installed && t.login === true;
 // 退出一家命令行的登录（换账号前用）。after：退完以后怎么重画。
 const signOut = (id, after) => act(async () => {
@@ -1097,16 +1097,18 @@ function setupPage() {
     return h("section", { className: `card wiz ${t.id}${ok ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, ok ? icon("check", 16) : i + 1), h("h3", {}, title), t.optional && h("span", { className: "tag" }, "可选"), h("span", { className: "soft small grow", role: "status" }, text),
       busy ? h("button", { onclick: send(t, "cancel") }, "取消") : ok ? [idle && h("button", { className: "primary", onclick: enable(t) }, "启用"),
           t.id !== "git" && (own ? h("button", { className: "plain", onclick: send(t, "login") }, "换登录方式") : h("button", { className: "plain", onclick: signOut(t.id, setupPage) }, "退出登录"))]
-        : !unknown && h("button", { className: "primary", onclick: send(t, t.installed ? "login" : "install") }, !t.installed ? "安装" : "去登录")),
+        : !unknown && [!t.installed && t.id !== "git" && h("button", { className: "plain", title: "装在别的盘，或者是用别的 Windows 账号装的，可能找不到。选一下它的安装文件夹就行。", onclick: send(t, "locate") }, "已经装了？选位置"),
+          h("button", { className: "primary", onclick: send(t, t.installed ? "login" : "install") }, !t.installed ? "安装" : "去登录")]),
       (!ok || busy === "login") && h("p", { className: "small soft" }, tip, !t.installed && !unknown ? ` 来源：${t.source}` : ""),
       !ok && t.id === "claude" && h("p", { className: "small soft" }, "这一家不装也行：Gemini 登录后，星枢会自动借它自带的那份 Claude 额度（要付费的 Google AI Pro 才有），那时 Claude 只当顾问，由 Gemini 主持、GPT 写代码。"),
       busy === "login" && h("p", { className: "setup small" }, own ? "登录方式选好以后，把那个黑色窗口关掉（或者在里面输入 /quit），这里就会更新。" : "浏览器没有自动打开，或者网页给了你一串验证码，就看那个黑色窗口：里面有网址，验证码也粘贴在那里。"),
       (busy === "install" || t.error) && t.log.length > 0 && h("pre", { className: "wizlog" }, t.log.join("\n")), t.error && h("p", { className: "small warn" }, t.error));
   };
   page("配置向导", `点按钮就行，不用敲命令。登录在各家官网完成，星枢看不到你的密码。${n}/${must.length} 项就绪。`, tools.filter((t) => t.id !== "deepseek").map(step), // DeepSeek 能动手的那一面并在下面它自己那一格里，不另起一行
-    h("section", { className: `card wiz deepseek${d.key ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, d.key ? icon("check", 16) : tools.filter((t) => t.id !== "deepseek").length + 1), h("h3", {}, "DeepSeek"), h("span", { className: "tag" }, "可选"), h("span", { className: "soft small grow" }, d.key ? "已填写" : "不填也能用"),
+    h("section", { className: `card wiz deepseek${d.key ? " ok" : ""}` }, h("div", { className: "row" }, h("span", { className: "num" }, d.key ? icon("check", 16) : tools.filter((t) => t.id !== "deepseek").length + 1), h("h3", {}, "DeepSeek"), h("span", { className: "tag" }, "可选"), h("span", { className: "soft small grow" }, d.key ? "已填写" : d.locked ? "要重新填一次 key" : "不填也能用"),
       !d.key && h("button", { onclick: act(() => api("open-url", { url: KEY_PAGE })) }, "获取 key"), !d.key && h("button", { onclick: key }, "填写 key")),
-      !d.key && h("p", { className: "small soft" }, `只用来更快地判断你想做什么。不填就由 ${shared ? "Gemini" : "Claude"} 判断，以后也能在“模型与技能”里填。`),
+      d.locked && h("p", { className: "small warn" }, `${noKey()}。重新填不会影响那个账号存的。`),
+      !d.key && h("p", { className: "small soft" }, "用来做预检（这句话是不是接着对上一家说的、简单还是复杂），还有记笔记、压缩对话。不填也能用，以后也能在“模型与技能”里填。"),
       // 它还有能动手的一面：千问的登录方式里带它的型号时，借千问的命令行干活，和上面的 key 是两回事
       hands && h("div", { className: "row", style: "margin-top:8px" }, h("span", { className: "small soft grow" }, "让它也能动手（借千问的命令行，和 key 无关）：", toolReady(hands) ? (S.config.bodies.deepseek.enabled ? "已启用" : "可以用，还没启用") : "千问的命令行里还没有它的型号（千问的套餐里带的，或者在千问的窗口里 /auth 用它自己的 key 加的，都算）"),
         toolReady(hands) && !S.config.bodies.deepseek.enabled && h("button", { onclick: enable(hands) }, "启用"))),
@@ -1116,7 +1118,7 @@ function setupPage() {
 // —— 面板 ——
 const skyCanvas = h("canvas", { className: "sky", title: "点一颗星看它是谁；拖动旋转，滚轮缩放，双击复位" });
 let paintSky, reveal = null;
-const ROLES = { host: "主持", scout: "侦察", plan: "写方案", build: "写代码", review: "审查", answer: "回答", advise: "当顾问", synth: "综合", route: "判断意图", exam: "考题", test: "试一句", compact: "压缩对话", note: "记笔记", browse: "操作浏览器" };
+const ROLES = { host: "主持", scout: "侦察", plan: "写方案", build: "写代码", review: "审查", answer: "回答", advise: "当顾问", synth: "综合", route: "预检", exam: "考题", test: "试一句", compact: "压缩对话", note: "记笔记", browse: "操作浏览器" };
 const HOURS = { "5h": 5, "5 小时": 5, weekly: 168, "7 天": 168 };
 const FAILED = { quota: "额度用完", auth: "要登录", hang: "卡住", timeout: "超时", cancelled: "已停止", missing: "未安装" };
 const lasts = (hrs) => (hrs >= 48 ? `${Math.round(hrs / 24)} 天` : hrs >= 1 ? `${hrs.toFixed(1)} 小时` : `${Math.round(hrs * 60)} 分钟`);
@@ -1138,7 +1140,7 @@ function advice() {
   return ["good", "各家都在，额度够用，按正常分工。"];
 }
 function gauge(b, log) {
-  const top = h("header", {}, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("h3", {}, b.label), h("span", { className: "grow small soft" }, b.id === "deepseek" ? (S.config.workflow.flow === "host" ? "预检难易" : "判断意图") : S.config.workflow.advisor === b.id ? `顾问 · ${modelName(b.id, current(b.id).model)}` : modelName(b.id, current(b.id).model)), h("span", { className: "small state" }, b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason));
+  const top = h("header", {}, h("i", { className: `dot ${b.state === "ready" ? "" : "off"}` }), h("h3", {}, b.label), h("span", { className: "grow small soft" }, b.id === "deepseek" ? "预检" : S.config.workflow.advisor === b.id ? `顾问 · ${modelName(b.id, current(b.id).model)}` : modelName(b.id, current(b.id).model)), h("span", { className: "small state" }, b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason));
   const fact = (k, v) => h("div", {}, h("small", {}, k), h("b", {}, v)), calls = fact("近 5 小时", `${b.calls_5h} 次`);
   if (b.id === "deepseek") {
     const mine = log.filter((x) => x.body === "deepseek" && x.status === "ok").slice(0, 30), avg = mine.length ? mine.reduce((a, x) => a + x.seconds, 0) / mine.length : 0;
@@ -1172,7 +1174,7 @@ const CAST = {
     job: "协作开发时由她写方案、写代码，审查没过也由她改。你点她的名，她就放下别的直接做。" },
   gpt: { tag: "查逻辑、挑错的那位", look: "白色长发、头上长角的龙娘，一身白裙，背后一对小翅膀。",
     good: ["数学和逻辑推理强", "查漏洞、挑错仔细，不轻易放行", "说话直接，不绕弯"],
-    job: "Claude 写完的代码由她查逻辑；写方案时和 Claude 各出一版，互相比；主持人安排会审时，她占一个席位。" },
+    job: "Claude 写完的代码由她查逻辑；写方案时和 Claude 各出一版，互相比；讨论时她提方案，问行不行时她占一个审查席。" },
   gemini: { tag: "主持人", look: "蓝紫渐变长发的猫娘，深色短裙配紫色点缀。",
     good: ["能看图片", "一口气读完长文档、多份文件或整个项目", "文字表达好，额度也相对宽裕"],
     job: "你说的每句话先到她这里：简单的她自己答，要动手的交给协作开发，要多听几家意见的由她点名安排。动手前的侦察、操作内置浏览器、审查时核对需求有没有做到，也是她。" },
@@ -1189,14 +1191,14 @@ const CAST = {
     good: ["快：一两秒就回话", "便宜：按量计费，一次几厘钱", "不读项目、不写代码，只做判断"],
     job: "每句话先过她一眼：这活是大是小，是不是接着让上一位回答的模型继续。她判断完，主持人才接手。" },
 };
-const ADVISING = "现在她借的是 Gemini 自带的那点 Claude 额度，比订阅少得多，所以不主持、不写代码、不占会审的席位，只当顾问：别人拿不准的时候请她给个意见。订阅版的 Claude 装好、登录之后，会自动换回写代码的主力。";
+const ADVISING = "现在她借的是 Gemini 自带的那点 Claude 额度，比订阅少得多，所以不主持、不写代码、不占审查席，只当顾问：别人拿不准的时候请她给个意见。订阅版的 Claude 装好、登录之后，会自动换回写代码的主力。";
 let usageNow = null; // 面板最近一次拿到的用量数据，介绍里的“最近的活”用它
 // 这位现在排在哪些岗位上：照设置里“各步骤按顺序找人”的名单算，排第一的是首选，后面的是前一位用不了时的替补。
 function posts(id) {
   const roles = S.config.roles, flow = S.config.workflow;
   if (id === "host") return [];
-  if (id === "deepseek") return flow.router === "deepseek" ? [[flow.flow === "host" ? "预检难易" : "判断意图", 0]] : [];
-  return ["host", "scout", "plan", "build", "review", "browse", "answer", "synth"].filter((k) => k !== "host" || flow.flow === "host").map((k) => [ROLES[k], (roles[k] || []).indexOf(id)]).filter(([, i]) => i >= 0).sort((m, n) => m[1] - n[1]);
+  if (id === "deepseek") return flow.router === "deepseek" ? [["预检", 0]] : [];
+  return ["host", "scout", "plan", "build", "review", "browse", "answer", "synth"].map((k) => [ROLES[k], (roles[k] || []).indexOf(id)]).filter(([, i]) => i >= 0).sort((m, n) => m[1] - n[1]);
 }
 // 最近被分配的活：每一条是一次真实调用（干的是哪一步、哪段对话、什么时候、用了多久、成没成）。点一条回到那段对话。
 // 星枢娘自己不干活，她那一页列的是她派出去的活。
@@ -1226,7 +1228,7 @@ function meet(from) {
     stage, card, h("button", { className: "meet-x", onclick: shut, title: "Esc" }, icon("close", 16), "关闭"));
   const show = (id) => {
     const who = CAST[id] || { tag: "", look: "", good: [], job: "" }, b = stars().find((x) => x.id === id), flow = S.config.workflow, roles = S.config.roles, adv = flow.advisor === id, list = posts(id), others = ["host", ...stars().map((x) => x.id)];
-    const tag = id === "host" || id === "deepseek" ? who.tag : adv ? "顾问" : flow.flow === "host" && roles.host?.[0] === id ? "主持人" : roles.build?.[0] === id ? "写代码的主力" : roles.review?.[0] === id || flow.review_panel?.[0] === id ? "查逻辑、挑错的那位" : flow.review_panel?.includes(id) ? "审查席上的一位" : "各岗位的替补";
+    const tag = id === "host" || id === "deepseek" ? who.tag : adv ? "顾问" : roles.host?.[0] === id ? "主持人" : roles.build?.[0] === id ? "写代码的主力" : roles.review?.[0] === id || flow.review_panel?.[0] === id ? "查逻辑、挑错的那位" : flow.review_panel?.includes(id) ? "审查席上的一位" : "各岗位的替补";
     const now = !b ? "" : [id === "deepseek" ? (S.deepseek.balance.length ? `余额 ${money(S.deepseek)}` : "") : modelName(id, current(id).model), b.busy ? "工作中" : b.state === "ready" ? "待命" : b.reason, id !== "deepseek" && left(b) !== null ? `额度剩 ${left(b)}%` : id !== "deepseek" ? usedText(b) : ""].filter(Boolean).join(" · ");
     box.style.setProperty("--c", id === "host" ? "#35c2c4" : `var(--${id})`);
     art.src = `/avatars/stand-${id}.png`;
@@ -1325,7 +1327,7 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
   // —— 模型框：一次看一家，左右切换 ——
   const stage = h("div", { className: "slide-box" }), dots = h("div", { className: "slide-dots" }), who = h("div", { className: "slide-who" });
   const body = (id) => S.members.find((b) => b.id === id);
-  const said = (id) => (id === "deepseek" ? (!S.deepseek.key ? "没有填 key" : S.deepseek.note || (S.config.workflow.router === "deepseek" ? "已启用" : "没有启用")) : stateText(body(id)));
+  const said = (id) => (id === "deepseek" ? (!S.deepseek.key ? noKey() : S.deepseek.note || (S.config.workflow.router === "deepseek" ? "已启用" : "没有启用")) : stateText(body(id)));
   const ready = (id) => (id === "deepseek" ? S.deepseek.key && !S.deepseek.note && S.config.workflow.router === "deepseek" : body(id)?.state === "ready");
   function fields(id) {
     const b = body(id), c = cfg.bodies[id], list = S.models[id] || [], slug = bySlug(id), out = h("p", { className: "small soft slide-out", role: "status" });
@@ -1390,12 +1392,12 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
   // 角色、名字、必选、多家怎么算、最多几家、说明。排列的次序就是干活的先后（前六个在主线上，顾问和杂活在旁边）。
   const TEAM = [
     ["host", "主持", true, "按顺位", 9, "每句话先到主持人这里，由它自己答，或者交给别人。排在前面的先上，用不了就换下一家。"],
-    ["scout", "侦察", false, "按顺位", 9, "动手前先把项目通读一遍，写个简报给规划的人。空着就不侦察。"],
-    ["plan", "出方案", false, "各出一版", 2, "动手前这里的两家各写一版方案，再合并并标出分歧。只放一家就只出一版；空着就由动手的那家自己写计划。"],
+    ["scout", "侦察", false, "按顺位", 9, "动手前先把项目通读一遍，写个简报给规划的人；讨论时写成大家共用的简报。空着就不侦察。"],
+    ["plan", "出方案", false, "各出一版", 2, "动手前这里的两家各写一版方案，再合并并标出分歧。只放一家就只出一版；空着就由动手的那家自己写计划。讨论时，提方案的也是这里的人。"],
     ["build", "动手", true, "按顺位", 9, "写代码、改文件、跑命令。排第一的是主笔；返工没过时换下一家接手。"],
-    ["review", "审查", true, "每席都审", 9, "写完以后这里的每一家各审一遍。主笔不审自己写的，由别家补上。"],
-    ["synth", "综合", false, "按顺位", 9, "会审之后把几家的话合成一份结论。空着就由主持人兼任。"],
-    ["advisor", "顾问", false, "只设一位", 1, "不主持、不写代码、不占审查席，只在方案有分歧、最后审查还有争议时出主意。适合额度金贵的那一家。"],
+    ["review", "审查", true, "每席都审", 9, "写完以后这里的每一家各审一遍。主笔不审自己写的，由别家补上。讨论时负责挑毛病；你问某个东西行不行，也是这几家来判断。"],
+    ["synth", "综合", false, "按顺位", 9, "讨论和审查最后由它收尾，合成一份结论。空着就由主持人兼任。"],
+    ["advisor", "顾问", false, "只设一位", 1, "不主持、不写代码、不占审查席，只在方案有分歧、最后审查还有争议、讨论谈不拢时出主意。适合额度金贵的那一家。"],
     ["chore", "杂活", false, "只收 DeepSeek", 1, "记项目笔记、压缩长对话这类纯文字的活。DeepSeek 在这里就交给它，省下三家的额度；它不在时由三家自己做。"]];
   const seats = { // 每个星座里现在是谁、怎么改
     host: [() => cfg.roles.host, (v) => (cfg.roles.host = v)],
@@ -1411,7 +1413,7 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
   const handy = (id) => id !== "deepseek" || (!!body(id) && !!cfg.bodies.deepseek?.enabled);
   const fits = (role, id) => (role === "chore" ? id === "deepseek" : handy(id) && (!["build", "scout"].includes(role) || body(id)?.hands !== false));
   // 分工方案：现在这套分工叫什么（和哪一套一模一样就是哪一套），换用、另存、删除
-  const ROLE_KEYS = ["host", "scout", "plan", "build", "review", "synth", "answer", "route", "browse"];
+  const ROLE_KEYS = ["host", "scout", "plan", "build", "review", "synth", "answer", "browse"];
   const lineupNow = () => ({ roles: cfg.roles, planners: f.planners, review_panel: f.review_panel, advisor: f.advisor, use_scout: f.use_scout, dual_plan: f.dual_plan });
   const sig = (l) => JSON.stringify([ROLE_KEYS.map((k) => l.roles[k]), l.planners, l.review_panel, l.advisor, l.use_scout, l.dual_plan]);
   const lineups = () => ({ ...S.templates, ...S.config.lineups });
@@ -1501,7 +1503,6 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
     h("section", { className: "cf" }, h("h3", {}, "Claude 用哪份额度"),
       one("来源", f.claude_from, [["auto", "自动：订阅的能用就用订阅的，否则借 Gemini 自带的"], ["cli", "只用订阅的"], ["agy", "只用 Gemini 自带的那份"]], (v) => (f.claude_from = v), "Claude 有两个来路：你自己的订阅，或者 Gemini 自带的那一小份。借来的那份少，所以用它时 Claude 只当顾问，由 Gemini 主持、GPT 写代码。两种情况下的分工顺序各存各的。"), source),
     h("section", { className: "cf" }, h("h3", {}, "分工"),
-      one("怎么决定做法", f.flow, [["host", "主持人：带着完整对话自己决定"], ["route", "先分类：只看这一句话（老办法）"]], (v) => (f.flow = v), "主持人方式：每句话先到主持人那里，它自己答，或者写明交给谁、怎么做，每个决定都写在对话里。先分类：由一个模型看一眼这句话，在几种做法里选一种。"),
       tip(h("div", { className: "cf-team" }, h("span", {}, "谁干什么"), teamNote, h("span", { className: "grow" }), h("button", { type: "button", onclick: () => show("team") }, "去分工星图里排")), "每一步谁来、谁替补，在“分工”那一页的星图上排：把模型拖进角色的星座里。排好的可以存成方案，以后一选就换。"),
       h("div", { className: "cf-sw2" }, sw(f, "approve_plan", "动手前先让我看计划", "协作开发时，计划写好先停下来等你点头或提意见，再开始改文件。"), sw(f, "auto_light", "简单的活自动用轻量型号", "判断出任务简单时，写代码和回答换成各家的轻量型号。审查始终用强的。"),
         sw(f, "takeover", "返工没过就换一家接手", "返工的轮数用完、审查还是没过时，交给你之前，先换“动手”星座里的下一家接手再改一次。一轮任务只换这一次。")),
@@ -1509,7 +1510,7 @@ function makeConf(tab = "set", at = 0, quiet = false) { // quiet：不播入场�
     ), h("div", { className: "conf-col" },
     h("section", { className: "cf" }, h("h3", {}, "省额与记忆"),
       sw(cfg.saver, "on", "额度不多时自动省着用", "开始省：只出一版方案、跳过侦察、少一席审查，小活换轻量型号，活优先派给额度多的一家。你点名的模型不会被换掉。"),
-      h("div", { className: "cf-col" }, num(cfg.saver, "low_pct", "剩余低于", "剩余额度低于这个百分比就开始省着用。", "% 开始省着用"), num(cfg.saver, "ask_pct", "剩余低于", "剩余额度低于这个百分比，协作开发和会审会先停下来问你。", "% 先停下来问我"), num(cfg.saver, "task_pct", "一个任务用掉", "一个任务已经用掉某家这么多个百分点的额度，就停下来问你。0 是不问。", "% 就问我")),
+      h("div", { className: "cf-col" }, num(cfg.saver, "low_pct", "剩余低于", "剩余额度低于这个百分比就开始省着用。", "% 开始省着用"), num(cfg.saver, "ask_pct", "剩余低于", "剩余额度低于这个百分比，协作开发、讨论和审查会先停下来问你。", "% 先停下来问我"), num(cfg.saver, "task_pct", "一个任务用掉", "一个任务已经用掉某家这么多个百分点的额度，就停下来问你。0 是不问。", "% 就问我")),
       sw(f, "memory", "给每个项目记笔记", "任务做完后用轻量型号把目标、约定、进展记成笔记，以后在这个项目里开新对话会带上。存在本机。"),
       h("div", { className: "cf-col" }, num(f, "compact_tokens", "对话超过", "对话累计超过这么多 token 就自动压缩：最早的几轮写成摘要，最初的要求和最近几轮保留原文。", "token 就压缩"))),
     h("section", { className: "cf" }, h("h3", {}, "浏览器与检查"),

@@ -28,7 +28,8 @@ StarNexus is a Windows desktop app. You say what you want: Gemini hosts, Claude 
 
 - **No modes to pick**: just talk. The host reads your message and decides whether to answer itself, hand it to one model, ask several for separate answers, or start a collaborative build.
 - **Collaborative build**: plan → write code → run checks → review by another vendor → rework if it fails, then a short report back to you.
-- **Council**: several models answer the same question without seeing each other. The answers are shuffled and anonymised, then merged into agreements, disagreements and open questions.
+- **Discussion**: say "discuss what we should do next" and the models work by role. One reads the project and writes a shared brief, some propose, others challenge, a second round happens only if they disagree, and it closes with a conclusion and an action list.
+- **Review on request**: ask "is this plan any good" and the models in the review seats judge it independently, without seeing each other. Their answers are compared anonymously and end in pass, pass with conditions, or fail.
 - **@ mentions**: `@Claude add a light theme` means Claude does it directly; `@Claude @GPT` means each answers on its own.
 - **Arrange the roles yourself**: each role (host, build, review…) is a constellation; drag a model's star into it and that model takes the job. Arrangements can be saved as line-ups and switched with one click. See [Arranging the roles yourself](#arranging-the-roles-yourself).
 - **More than three models**: Qwen, GLM, DeepSeek and Kimi are optional members that run through Qwen's command-line tool, which works directly in mainland China. See [Optional members](#optional-members-qwen-glm-deepseek-kimi).
@@ -71,7 +72,7 @@ StarNexus is a Windows desktop app. You say what you want: Gemini hosts, Claude 
 ### Installer (recommended)
 
 1. **Download**: get the latest `StarNexus-Setup-x.y.z.exe` from [Releases](https://github.com/WindLessRuotian/StarNexus/releases) and run it. Requires 64-bit Windows 10/11. The installer is not code-signed; when Windows says "Windows protected your PC", click "More info" and then "Run anyway".
-2. **Follow the setup wizard**: the first launch opens the setup wizard (配置向导). For Git, Claude, GPT and Gemini, click "Install" (安装) for anything missing (this runs each vendor's official install script), then "Sign in" (去登录). Sign-in happens on the vendor's own site; StarNexus never sees your password. To switch accounts later, click "Sign out" (退出登录) on the same row and sign in again.
+2. **Follow the setup wizard**: the first launch opens the setup wizard (配置向导). For Git, Claude, GPT and Gemini, click "Install" (安装) for anything missing (this runs each vendor's official install script), then "Sign in" (去登录). Sign-in happens on the vendor's own site; StarNexus never sees your password. To switch accounts later, click "Sign out" (退出登录) on the same row and sign in again. If something you already have shows as not installed (it is on another drive, or was installed under another Windows account), click "Already installed? Choose location" (已经装了？选位置) and pick its install folder.
 3. **Say something**: for example "make a pomodoro timer web page with start, pause and reset". If no folder is chosen, StarNexus creates a new project under `Documents\星枢作品`.
 
 It still works with one or two models missing; tasks are reassigned automatically. DeepSeek is optional, and leaving its key empty changes nothing.
@@ -132,7 +133,7 @@ Optional: with [pandoc](https://pandoc.org) installed, LaTeX, Markdown and Word 
 |---|---|---|
 | **Gemini** | Host (understands you, decides the approach, synthesises, reports back), scouts the project, checks requirements, operates the browser | Can see images, can read a whole project in one go, and has a relatively generous quota |
 | **Claude** | Writes plans, writes code, reworks | The most reliable at writing code; its quota is precious, so it is saved for coding |
-| **GPT** | Checks logic and edge cases, writes a competing plan alongside Claude, sits on the council | Strong reasoning and careful fault-finding |
+| **GPT** | Checks logic and edge cases, writes a competing plan alongside Claude, holds a review seat | Strong reasoning and careful fault-finding |
 | **DeepSeek** | Pre-check: is this message a follow-up to the previous model, and is it simple or complex | Answers in a second or two and is very cheap; it does not read the project or write code |
 
 When a model is unavailable the next in line takes over. This table is only the built-in "Standard" line-up; you can arrange who does what yourself, see [Arranging the roles yourself](#arranging-the-roles-yourself) below.
@@ -144,7 +145,9 @@ Every message goes to the **host** first. It has the whole conversation, can onl
 | What the host does | When | Then |
 |---|---|---|
 | Answers itself | Questions, explanations, analysis, summaries, copywriting | That is your answer |
-| Calls on several: `@Claude @GPT question` | You say "all of you take a look" or "discuss this" | Each answers independently; the answers are shuffled anonymously and handed back to the host to synthesise. This is the **council** |
+| Discussion (讨论) | "Discuss this", "what should we do next": there is no answer yet | By line-up: Scout writes a shared brief → Plan proposes → Review challenges → one reply round if they disagree → the Advisor is asked if they still cannot agree → Synthesis closes |
+| Review (审查) | "Is this plan any good", "all of you look at this project": something exists and needs judging | The review seats judge independently; Synthesis gets the answers anonymously and gives pass, pass with conditions, or fail |
+| Calls on several: `@Claude @GPT question` | You said which models you want to hear from | Each answers separately, with no synthesis |
 | Hands off to a collaborative build | Files need to be created or changed (the host cannot edit) | Plan, write, review; the host reports back when done |
 | Calls on one: `@GPT task` | One model is enough and it is the better fit | That model answers you directly |
 | Opens a page or operates the browser | You want to see a page, or want something clicked, filled in or searched on a page | Happens in the browser on the right |
@@ -169,7 +172,7 @@ Type `@` in the input box to list the models. With an @ in the message, the peop
 | Then, without an @, "move the button a bit left" | With a DeepSeek key set, it recognises this as a follow-up to the previous model and sends it there |
 | `@GPT @Gemini review this change` | Say this when you want others to check: both look at the change in the isolated copy |
 
-Only what the host arranges counts as a council (with synthesis). When you @ several models yourself you get each one's own words; if you then want a conclusion, just say "synthesise".
+When you @ several models yourself you get each one's own words, with no synthesis; if you then want a conclusion, just say "synthesise".
 
 ### Arranging the roles yourself
 
@@ -184,7 +187,7 @@ In Config → Roles (配置 → 分工), every role is a constellation and every
 | Plan (出方案) | No | Each writes a plan before building, then the plans are merged | Up to two, one plan each; if empty, the builder writes its own plan |
 | Build (动手) | Yes | Writes code, edits files, runs commands | The first is the lead; if rework fails, the next takes over |
 | Review (审查) | Yes | Each reviews once after the code is written | Every seat reviews: seat one checks logic and edge cases, seat two checks against the requirements, seat three onward looks at the whole |
-| Synthesis (综合) | No | Merges the council's answers into one | In order; if empty, the host does it |
+| Synthesis (综合) | No | Closes discussions and reviews by merging what was said into one conclusion | In order; if empty, the host does it |
 | Advisor (顾问) | No | Gives an opinion when plans disagree or a review is disputed | One only; an advisor does not host, write code or hold a review seat |
 | Chores (杂活) | No | Keeps the project notes, compresses long conversations | Currently DeepSeek only |
 
@@ -204,12 +207,12 @@ Claude can come from two places: your own subscription, or the Claude quota bund
 | | Regular strategy | Advisor strategy |
 |---|---|---|
 | Where Claude comes from | Your own Claude subscription | The Claude quota bundled with Gemini (paid Google AI Pro only) |
-| What Claude does | Writes code, writes one plan, sits on the council | Advisor only: decides when the two plans disagree, rules when a dispute remains after rework. At most 3 times per 5 hours |
+| What Claude does | Writes code, writes one plan, proposes in discussions | Advisor only: decides when the two plans disagree, rules when a dispute remains after rework. At most 3 times per 5 hours |
 | Host | Gemini, then GPT, Claude last | Gemini, then GPT |
 | Plans | Claude and GPT, one each | Gemini and GPT, one each |
 | Code | Claude | GPT |
 | Review | GPT checks logic, Gemini checks requirements | Gemini |
-| Council seats | Claude and GPT; Gemini only synthesises | Gemini and GPT |
+| Who joins a discussion | Claude and GPT propose, Gemini challenges | Gemini and GPT |
 
 This is decided at every launch and whenever you click "Detect again" (重新检测); it does not switch while a conversation is running. A subscription that has temporarily run out does not count as "unavailable"; the usual order of succession applies then. To choose yourself, go to Config and set "Which Claude quota to use": automatic, subscription only, or Gemini's bundled quota only. Each strategy keeps its own role order.
 
@@ -225,7 +228,7 @@ Conversations grouped by project on the left, the chat in the middle, the input 
 | Where | What you can do |
 |---|---|
 | New, Search | `Ctrl+J`, `Ctrl+K` |
-| Library | Upload documents for use in any conversation; also find earlier changes, council conclusions and attachments |
+| Library | Upload documents for use in any conversation; also find earlier changes, conclusions from discussions and reviews, and attachments |
 | Status bar, bottom left | Remaining quota, StarNexus's own resource use, dashboard, config, settings |
 | `…` to the right of a conversation | Pin, rename, fork, export, delete |
 | `+` in the input box | Local files, pick from the library, skills (or type `/`), check command, project notes |
@@ -301,7 +304,7 @@ These look at each vendor's tightest limit window. All percentages can be change
 | Remaining quota | What happens |
 |---|---|
 | Below 30% | One plan only, no scouting, one review seat fewer; answers and synthesis switch to a lighter model; work goes preferentially to whoever has more quota |
-| Below 15% | Stops to ask you before a collaborative build or council starts, before writing code and before rework |
+| Below 15% | Stops to ask you before a collaborative build, discussion or review starts, before writing code and before rework |
 | Below the reserve line (Claude 5%, others 10%) | No more work is given; another vendor takes over |
 
 It also stops to ask when a single task has used 40 percentage points of one vendor's quota. Whatever was skipped is recorded in a "saving" step in the conversation.
@@ -394,7 +397,7 @@ StarNexus's own mascot was generated by the project author with an AI image tool
 
 - **Your code and questions are sent to the vendors you enabled.** For a project you do not want a vendor to see, disable that vendor in Config first.
 - **API keys are not passed to the CLIs by default**, so they cannot bypass your subscription and quietly bill per use.
-- **Councils and direct answers are read-only**: Claude gets only reading tools, Codex runs in a read-only sandbox, Gemini runs under rules that deny writes and commands, and Qwen Code (used by Qwen, GLM, DeepSeek and Kimi) runs in its read-only mode. All were tested and cannot write.
+- **Discussions, reviews and direct answers are read-only**: Claude gets only reading tools, Codex runs in a read-only sandbox, Gemini runs under rules that deny writes and commands, and Qwen Code (used by Qwen, GLM, DeepSeek and Kimi) runs in its read-only mode. All were tested and cannot write.
 - **Keys for optional members never pass through StarNexus**: you paste Kimi and DeepSeek keys into Qwen Code yourself, and they are stored in Qwen Code's own settings. StarNexus reads only the model ids and the names of the keys.
 - **Qwen Code's built-in "auto memory" is switched off by StarNexus**: after every answer it makes one more model call to organise its memory and only then exits, which is slow and costs extra quota. StarNexus turns it off with a separate settings file of its own and does not change your own Qwen settings.
 - **Review labels are honest**: when only one vendor is left and it reviews its own work, that is stated plainly.
@@ -488,7 +491,7 @@ In `%LOCALAPPDATA%\StarNexus\data` (when running from source, `data/` in the pro
 ## Acknowledgements
 
 - The ideas of splitting the work, protecting quota and "finished is not the same as passed" come from [TriBody-Agents](https://github.com/AFangTeam/TriBody-Agents) (MIT), which the advisor strategy also draws on. The code was written from scratch and nothing was copied. The main difference: that project is a supervisor console where rule files let agents dispatch work themselves and changes are written straight into the workspace; StarNexus dispatches from the program and puts changes in an isolated copy first.
-- The anonymous council borrows from [llm-council](https://github.com/karpathy/llm-council); git worktree isolation borrows from [Parallel Code](https://github.com/johannesjo/parallel-code) and [Agetor](https://github.com/alamops/agetor).
+- Comparing answers anonymously in reviews borrows from [llm-council](https://github.com/karpathy/llm-council); git worktree isolation borrows from [Parallel Code](https://github.com/johannesjo/parallel-code) and [Agetor](https://github.com/alamops/agetor).
 - The character art comes from [ai-chan-sheets](https://github.com/lmy414/ai-chan-sheets) (original designs by ZipZipPipe), and the pet animations from [dsh-pet](https://github.com/PC2005-cloud/dsh-pet).
 
 ## License
